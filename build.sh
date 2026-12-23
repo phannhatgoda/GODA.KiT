@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="GODA-stats"
+APP_NAME="GODA.mac"
 INSTALL_DIR="/Applications"
 
 if [[ "${1:-}" == "--local" ]]; then
@@ -14,9 +14,13 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 echo "Building $APP_NAME..."
 swiftc -O -parse-as-library \
-  -framework AppKit -framework Carbon -framework Foundation \
+  -framework AppKit -framework Carbon -framework IOKit -framework Foundation \
   "$SCRIPT_DIR"/Sources/*.swift \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+
+if [[ -f "$SCRIPT_DIR/Assets/AppIcon.icns" ]]; then
+  cp "$SCRIPT_DIR/Assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -26,19 +30,21 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundleDevelopmentRegion</key>
     <string>vi</string>
     <key>CFBundleExecutable</key>
-    <string>GODA-stats</string>
+    <string>GODA.mac</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.goda.stats</string>
+    <string>com.goda.mac</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>GODA-stats</string>
+    <string>GODA.mac</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

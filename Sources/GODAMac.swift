@@ -118,7 +118,7 @@ struct SystemMetrics {
     let ramWiredBytes: UInt64
     let ramCompressedBytes: UInt64
     let swapUsedBytes: UInt64
-    let pressureLevel: Int // 1 = Normal, 2 = Warn, 4 = Critical
+    let pressureLevel: Int
 
     let ssdUsedPct: Int
     let ssdFreeBytes: UInt64
@@ -265,21 +265,24 @@ final class MetricsCollector {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private var dropdownMenu: NSMenu!
     private let collector = MetricsCollector()
     private var timer: Timer?
     private var lastMetrics: SystemMetrics?
 
-    private let appName = "GODA-stats"
-    private let appVersion = "1.1.0"
-    private let repoURLString = "https://github.com/phannhatgoda/GODA-stats"
-    private let launchAgentLabel = "com.goda.stats"
+    private let appName = "GODA.mac"
+    private let appVersion = "2.0.0"
+    private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
+    private let launchAgentLabel = "com.goda.mac"
 
     private let intervalKey = "RefreshIntervalSeconds"
+    private let showAwakeKey = "ShowAwakeIcon"
     private let showSSDKey = "ShowSSD"
     private let showRAMKey = "ShowRAM"
     private let showCPUKey = "ShowCPU"
     private let hotkeyKey = "ScreenshotHotkeyPreset"
 
+    private var keepAwakeMenuItem: NSMenuItem!
     private var captureMenuItem: NSMenuItem!
     private var hotkeyItems: [HotkeyPreset: NSMenuItem] = [:]
 
@@ -289,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let swapItem = NSMenuItem(title: "   Swap: ...", action: nil, keyEquivalent: "")
     private let cpuItem = NSMenuItem(title: "CPU: ...", action: nil, keyEquivalent: "")
 
+    private var toggleAwakeIconItem: NSMenuItem!
     private var toggleSSDItem: NSMenuItem!
     private var toggleRAMItem: NSMenuItem!
     private var toggleCPUItem: NSMenuItem!
@@ -307,31 +311,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var showAwakeIcon: Bool {
+        get { UserDefaults.standard.object(forKey: showAwakeKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: showAwakeKey) }
+    }
+
     private var showSSD: Bool {
-        get {
-            UserDefaults.standard.object(forKey: showSSDKey) as? Bool ?? true
-        }
-        set {
-            UserDefaults.standard.set(newValue, forKey: showSSDKey)
-        }
+        get { UserDefaults.standard.object(forKey: showSSDKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: showSSDKey) }
     }
 
     private var showRAM: Bool {
-        get {
-            UserDefaults.standard.object(forKey: showRAMKey) as? Bool ?? true
-        }
-        set {
-            UserDefaults.standard.set(newValue, forKey: showRAMKey)
-        }
+        get { UserDefaults.standard.object(forKey: showRAMKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: showRAMKey) }
     }
 
     private var showCPU: Bool {
-        get {
-            UserDefaults.standard.object(forKey: showCPUKey) as? Bool ?? true
-        }
-        set {
-            UserDefaults.standard.set(newValue, forKey: showCPUKey)
-        }
+        get { UserDefaults.standard.object(forKey: showCPUKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: showCPUKey) }
     }
 
     private var hotkeyPreset: HotkeyPreset {
@@ -350,6 +347,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
         setupMenu()
         applyHotkey()
         _ = collector.collect() // prime CPU delta
@@ -357,10 +360,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduleTimer()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        KeepAwakeManager.shared.disable()
+        GlobalHotkeyManager.shared.unregister()
+    }
+
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            toggleKeepAwake()
+        } else {
+            statusItem.menu = dropdownMenu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        }
+    }
+
     private func setupMenu() {
         let menu = NSMenu()
 
-        // Quick screenshot action at top
+        // Keep Awake quick action
+        keepAwakeMenuItem = NSMenuItem(title: "Giữ máy luôn thức: TẮT (Chạm 2 ngón)", action: #selector(toggleKeepAwake), keyEquivalent: "")
+        keepAwakeMenuItem.target = self
+        menu.addItem(keepAwakeMenuItem)
+
+        // Screenshot quick action
         captureMenuItem = NSMenuItem(title: "Chụp màn hình", action: #selector(triggerScreenshotFromMenu), keyEquivalent: "")
         captureMenuItem.target = self
         menu.addItem(captureMenuItem)
@@ -374,20 +398,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Metric visibility toggles (1, 2, or all 3)
+        // Metric & icon visibility toggles
         let displayMenu = NSMenu()
-        toggleSSDItem = NSMenuItem(title: "SSD", action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        toggleAwakeIconItem = NSMenuItem(title: "Icon Giữ máy thức", action: #selector(toggleDisplayItem(_:)), keyEquivalent: "")
+        toggleAwakeIconItem.target = self
+        toggleAwakeIconItem.tag = 0
+
+        toggleSSDItem = NSMenuItem(title: "SSD", action: #selector(toggleDisplayItem(_:)), keyEquivalent: "")
         toggleSSDItem.target = self
         toggleSSDItem.tag = 1
 
-        toggleRAMItem = NSMenuItem(title: "RAM", action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        toggleRAMItem = NSMenuItem(title: "RAM", action: #selector(toggleDisplayItem(_:)), keyEquivalent: "")
         toggleRAMItem.target = self
         toggleRAMItem.tag = 2
 
-        toggleCPUItem = NSMenuItem(title: "CPU", action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        toggleCPUItem = NSMenuItem(title: "CPU", action: #selector(toggleDisplayItem(_:)), keyEquivalent: "")
         toggleCPUItem.target = self
         toggleCPUItem.tag = 3
 
+        displayMenu.addItem(toggleAwakeIconItem)
+        displayMenu.addItem(NSMenuItem.separator())
         displayMenu.addItem(toggleSSDItem)
         displayMenu.addItem(toggleRAMItem)
         displayMenu.addItem(toggleCPUItem)
@@ -396,20 +426,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         displayParent.submenu = displayMenu
         menu.addItem(displayParent)
         updateDisplayCheckmarks()
-
-        // Refresh interval submenu
-        let intervalMenu = NSMenu()
-        for sec in [2, 3, 5] {
-            let item = NSMenuItem(title: "\(sec) giây", action: #selector(selectInterval(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = sec
-            intervalMenu.addItem(item)
-            intervalItems[sec] = item
-        }
-        let intervalParent = NSMenuItem(title: "Tốc độ cập nhật", action: nil, keyEquivalent: "")
-        intervalParent.submenu = intervalMenu
-        menu.addItem(intervalParent)
-        updateIntervalCheckmarks()
 
         // Screenshot hotkey submenu
         let hotkeyMenu = NSMenu()
@@ -424,6 +440,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyParent.submenu = hotkeyMenu
         menu.addItem(hotkeyParent)
         updateHotkeyCheckmarks()
+
+        // Refresh interval submenu
+        let intervalMenu = NSMenu()
+        for sec in [2, 3, 5] {
+            let item = NSMenuItem(title: "\(sec) giây", action: #selector(selectInterval(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = sec
+            intervalMenu.addItem(item)
+            intervalItems[sec] = item
+        }
+        let intervalParent = NSMenuItem(title: "Tốc độ cập nhật", action: nil, keyEquivalent: "")
+        intervalParent.submenu = intervalMenu
+        menu.addItem(intervalParent)
+        updateIntervalCheckmarks()
 
         // Launch at login toggle
         launchAtLoginItem = NSMenuItem(
@@ -449,7 +479,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
+        dropdownMenu = menu
+        updateKeepAwakeMenuItem()
     }
 
     private func scheduleTimer() {
@@ -503,48 +534,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if showSSD { cols.append(("\(m.ssdUsedPct)%", "SSD")) }
         if showRAM { cols.append(("\(m.ramUsedPct)%", "RAM")) }
         if showCPU { cols.append(("\(m.cpuTotal)%", "CPU")) }
-        if cols.isEmpty {
-            cols = [("\(m.cpuTotal)%", "CPU")]
-        }
+
+        let drawPill = showAwakeIcon || cols.isEmpty
+        let isAwake = KeepAwakeManager.shared.isAwake
 
         if let button = statusItem.button {
-            button.image = renderStatusImage(cols: cols)
+            button.image = renderStatusImage(cols: cols, showPill: drawPill, isAwake: isAwake)
             button.imagePosition = .imageOnly
         }
     }
 
-    private func renderStatusImage(cols: [(String, String)]) -> NSImage {
+    private func renderStatusImage(cols: [(String, String)], showPill: Bool, isAwake: Bool) -> NSImage {
         let colWidth: CGFloat = 31
         let spacing: CGFloat = 3
-        let count = CGFloat(cols.count)
-        let totalWidth = colWidth * count + spacing * max(0, count - 1)
+        let pillWidth: CGFloat = showPill ? 18 : 0
+        let pillGap: CGFloat = (showPill && !cols.isEmpty) ? 4 : 0
+        let colsWidth = cols.isEmpty ? 0 : (colWidth * CGFloat(cols.count) + spacing * CGFloat(max(0, cols.count - 1)))
+        let totalWidth = max(18, pillWidth + pillGap + colsWidth)
         let height: CGFloat = 22
 
         let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
-            let para = NSMutableParagraphStyle()
-            para.alignment = .center
+            var xOffset: CGFloat = 0
 
-            let valAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
-                .foregroundColor: NSColor.black,
-                .paragraphStyle: para
-            ]
-            let lblAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 7.5, weight: .medium),
-                .foregroundColor: NSColor.black,
-                .paragraphStyle: para
-            ]
+            // Draw Amphetamine-style pill icon (horizontal = OFF, vertical = ON)
+            if showPill {
+                let d: CGFloat = 14.5
+                let cx = pillWidth / 2
+                let cy = height / 2
+                let r = d / 2
+                let circleRect = NSRect(x: cx - r, y: cy - r, width: d, height: d)
 
-            for (idx, col) in cols.enumerated() {
-                let x = CGFloat(idx) * (colWidth + spacing)
-                NSString(string: col.0).draw(
-                    in: NSRect(x: x, y: 9.5, width: colWidth, height: 11.5),
-                    withAttributes: valAttrs
-                )
-                NSString(string: col.1).draw(
-                    in: NSRect(x: x, y: 1.0, width: colWidth, height: 9.5),
-                    withAttributes: lblAttrs
-                )
+                NSGraphicsContext.saveGraphicsState()
+                let circlePath = NSBezierPath(ovalIn: circleRect)
+                NSColor.black.setFill()
+                circlePath.fill()
+
+                // Cut crisp gap through center: horizontal when OFF, vertical when ON
+                NSGraphicsContext.current?.compositingOperation = .clear
+                let gapThickness: CGFloat = 2.2
+                let gapRect: NSRect
+                if isAwake {
+                    // Vertical split (ON = Always Awake)
+                    gapRect = NSRect(x: cx - gapThickness / 2, y: cy - r - 1, width: gapThickness, height: d + 2)
+                } else {
+                    // Horizontal split (OFF = Normal Sleep)
+                    gapRect = NSRect(x: cx - r - 1, y: cy - gapThickness / 2, width: d + 2, height: gapThickness)
+                }
+                NSBezierPath(rect: gapRect).fill()
+                NSGraphicsContext.restoreGraphicsState()
+
+                xOffset = pillWidth + pillGap
+            }
+
+            if !cols.isEmpty {
+                let para = NSMutableParagraphStyle()
+                para.alignment = .center
+
+                let valAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
+                    .foregroundColor: NSColor.black,
+                    .paragraphStyle: para
+                ]
+                let lblAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 7.5, weight: .medium),
+                    .foregroundColor: NSColor.black,
+                    .paragraphStyle: para
+                ]
+
+                for (idx, col) in cols.enumerated() {
+                    let x = xOffset + CGFloat(idx) * (colWidth + spacing)
+                    NSString(string: col.0).draw(
+                        in: NSRect(x: x, y: 9.5, width: colWidth, height: 11.5),
+                        withAttributes: valAttrs
+                    )
+                    NSString(string: col.1).draw(
+                        in: NSRect(x: x, y: 1.0, width: colWidth, height: 9.5),
+                        withAttributes: lblAttrs
+                    )
+                }
             }
             return true
         }
@@ -552,21 +619,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return image
     }
 
+    private func updateKeepAwakeMenuItem() {
+        let on = KeepAwakeManager.shared.isAwake
+        keepAwakeMenuItem.title = on
+            ? "Giữ máy luôn thức: Đang BẬT  (Chạm 2 ngón để tắt)"
+            : "Giữ máy luôn thức: Đang TẮT  (Chạm 2 ngón để bật)"
+        keepAwakeMenuItem.state = on ? .on : .off
+    }
+
+    @objc private func toggleKeepAwake() {
+        _ = KeepAwakeManager.shared.toggle()
+        updateKeepAwakeMenuItem()
+        if let m = lastMetrics {
+            refreshStatusBarImage(with: m)
+        }
+    }
+
     private func updateDisplayCheckmarks() {
-        let enabledCount = [showSSD, showRAM, showCPU].filter { $0 }.count
+        let enabledCount = [showAwakeIcon, showSSD, showRAM, showCPU].filter { $0 }.count
+        toggleAwakeIconItem.state = showAwakeIcon ? .on : .off
         toggleSSDItem.state = showSSD ? .on : .off
         toggleRAMItem.state = showRAM ? .on : .off
         toggleCPUItem.state = showCPU ? .on : .off
 
-        // Prevent unchecking the last remaining visible metric
+        toggleAwakeIconItem.isEnabled = !(showAwakeIcon && enabledCount == 1)
         toggleSSDItem.isEnabled = !(showSSD && enabledCount == 1)
         toggleRAMItem.isEnabled = !(showRAM && enabledCount == 1)
         toggleCPUItem.isEnabled = !(showCPU && enabledCount == 1)
     }
 
-    @objc private func toggleMetric(_ sender: NSMenuItem) {
-        let enabledCount = [showSSD, showRAM, showCPU].filter { $0 }.count
+    @objc private func toggleDisplayItem(_ sender: NSMenuItem) {
+        let enabledCount = [showAwakeIcon, showSSD, showRAM, showCPU].filter { $0 }.count
         switch sender.tag {
+        case 0:
+            if showAwakeIcon && enabledCount == 1 { return }
+            showAwakeIcon.toggle()
         case 1:
             if showSSD && enabledCount == 1 { return }
             showSSD.toggle()
@@ -586,13 +673,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func formatDecimalGB(_ bytes: UInt64) -> String {
-        let gb = Double(bytes) / 1_000_000_000.0
-        return String(format: "%.1f GB", gb)
+        String(format: "%.1f GB", Double(bytes) / 1_000_000_000.0)
     }
 
     private func formatBinaryGB(_ bytes: UInt64) -> String {
-        let gb = Double(bytes) / 1_073_741_824.0
-        return String(format: "%.1f GB", gb)
+        String(format: "%.1f GB", Double(bytes) / 1_073_741_824.0)
     }
 
     private func formatBinaryMBorGB(_ bytes: UInt64) -> String {
@@ -629,7 +714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? fm.removeItem(at: launchAgentURL)
             launchAtLoginItem.state = .off
         } else {
-            let execPath = Bundle.main.executablePath ?? "/Applications/GODA-stats.app/Contents/MacOS/GODA-stats"
+            let execPath = Bundle.main.executablePath ?? "/Applications/GODA.mac.app/Contents/MacOS/GODA.mac"
             let plist: [String: Any] = [
                 "Label": launchAgentLabel,
                 "ProgramArguments": [execPath],
@@ -671,7 +756,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func triggerScreenshotFromMenu() {
-        // Brief delay so the dropdown menu closes cleanly before capturing
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             ScreenshotManager.shared.startCapture()
         }
@@ -683,11 +767,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .informational
         alert.messageText = "\(appName) v\(appVersion)"
         alert.informativeText = """
-        Ứng dụng macOS native siêu nhẹ hiển thị nhanh SSD, RAM, CPU trên thanh Menu Bar và tích hợp chụp màn hình + vẽ ghi chú nhanh kiểu Lightshot.
+        Bộ tiện ích macOS native siêu nhẹ 3-trong-1 trên thanh Menu Bar:
 
-        • RAM tính theo chuẩn Activity Monitor (App + Wired + Nén), kèm áp lực RAM.
-        • Tùy chọn hiển thị 1, 2 hoặc cả 3 chỉ số trên thanh Menu Bar.
-        • Chụp màn hình & vẽ ghi chú (bút, mũi tên, khung, dạ quang, chữ) — ⌘C/Enter để copy, ⌘S để lưu, Esc để đóng.
+        1. Theo dõi SSD / RAM / CPU (chuẩn Activity Monitor, tùy chọn hiện 1–3 chỉ số).
+        2. Chụp màn hình & vẽ ghi chú nhanh kiểu Lightshot (phím tắt toàn cục, ⌘C copy, ⌘S lưu).
+        3. Giữ máy luôn thức kiểu Amphetamine (chạm 2 ngón / chuột phải vào icon để bật/tắt ngay).
 
         Tác giả: Phan Nhat (GODA)
         GitHub: \(repoURLString)
@@ -709,7 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 @MainActor
-struct GODAStatsApp {
+struct GODAMacApp {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

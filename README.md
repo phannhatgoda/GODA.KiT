@@ -1,35 +1,37 @@
-# GODA-stats
+# GODA.mac
 
-Ứng dụng macOS native siêu nhẹ viết bằng Swift, hiển thị nhanh **SSD**, **RAM**, **CPU** trên thanh Menu Bar và tích hợp **chụp màn hình + vẽ ghi chú nhanh** kiểu Lightshot.
+Bộ tiện ích **3-trong-1** cho macOS viết hoàn toàn bằng Swift native (~300 KB), siêu nhẹ trên thanh Menu Bar — thay thế cùng lúc **State** + **Lightshot** + **Amphetamine**.
 
-## Tính năng
-- **Siêu nhẹ, không làm nóng máy:** Dùng trực tiếp API hệ thống của macOS (`AppKit` + `Darwin/Mach` + `Carbon`), tiêu tốn < 0.5% CPU, không vẽ biểu đồ GPU liên tục. Khi không chụp màn hình, module chụp ảnh **không tốn thêm RAM hay CPU**.
-- **Tùy chọn hiển thị linh hoạt:** Bật/tắt tùy ý 1, 2 hoặc cả 3 chỉ số (`SSD`, `RAM`, `CPU`) ngay trong menu để không chiếm nhiều chỗ trên thanh Menu Bar.
-- **Đo RAM chuẩn Activity Monitor:** Tính theo `App + Wired + Nén` (không cộng phần Cache có thể thu hồi của macOS), hiển thị thêm **áp lực RAM** (Xanh / Vàng / Đỏ) và **Swap**.
-- **Chụp màn hình & vẽ ghi chú nhanh (kiểu Lightshot):**
-  - Chụp nhanh bằng phím tắt toàn cục (mặc định **`⇧⌘9`**, có thể đổi sang `⇧⌘2`, `⌥⌘S`, `⌃⇧4` hoặc tắt) hoặc bấm trực tiếp **Chụp màn hình** trong menu.
-  - Kéo chọn vùng chụp (hiển thị kích thước `WxH`, có 8 điểm kéo chỉnh lại vùng chọn).
-  - Thanh công cụ vẽ trực tiếp: **Bút vẽ (`1`)**, **Đường thẳng (`2`)**, **Mũi tên (`3`)**, **Hình tròn (`4`)**, **Hình chữ nhật (`5`)**, **Bút dạ quang (`6`)**, **Ghi chú chữ (`7`)**, **Đổi màu (`C`)**, **Hoàn tác (`⌘Z`)**.
-  - Thao tác nhanh: **`⌘C` / `Enter`** để copy vào clipboard, **`⌘S`** để lưu file PNG, **`Esc`** để hủy.
-- **Tùy chỉnh tốc độ cập nhật:** `2 giây` / `3 giây` / `5 giây` (mặc định `3 giây`).
-- **Khởi động cùng macOS:** Bật/tắt 1 chạm ngay trong menu.
-- **Tự thích ứng giao diện Sáng / Tối** của macOS.
+## Tính năng nổi bật
 
-## Yêu cầu hệ thống
-- macOS 13.0 trở lên (Apple Silicon & Intel)
-- Xcode Command Line Tools (`xcode-select --install`) để tự biên dịch từ mã nguồn.
+1. **Theo dõi hệ thống (`SSD | RAM | CPU`):**
+   - Đo RAM theo đúng chuẩn **Activity Monitor** (`App + Wired + Nén`, không cộng Cache ảo), hiển thị thêm áp lực RAM (Xanh / Vàng / Đỏ) và Swap.
+   - Tùy chọn bật/tắt linh hoạt **1, 2 hoặc cả 3 chỉ số** và **icon Giữ máy thức** trên thanh Menu Bar.
+   - Tốc độ cập nhật `2s / 3s / 5s` (mặc định `3s`), tiêu tốn < 0.5% CPU, không vẽ biểu đồ GPU liên tục.
+
+2. **Chụp màn hình & vẽ ghi chú nhanh (kiểu Lightshot):**
+   - Chụp bằng phím tắt toàn cục (mặc định **`⇧⌘9`**, đổi được sang `⇧⌘2`, `⌥⌘S`, `⌃⇧4` hoặc tắt) hoặc bấm **Chụp màn hình** trong menu.
+   - Kéo chọn vùng chụp (hiển thị kích thước `WxH`, 8 điểm chỉnh vùng chọn).
+   - Công cụ vẽ trực tiếp: **Bút vẽ (`1`)**, **Đường thẳng (`2`)**, **Mũi tên (`3`)**, **Hình tròn (`4`)**, **Hình chữ nhật (`5`)**, **Dạ quang (`6`)**, **Ghi chú chữ (`7`)**, **Đổi màu (`C`)**, **Hoàn tác (`⌘Z`)**.
+   - **`⌘C` / `Enter`** để copy vào clipboard, **`⌘S`** để lưu PNG, **`Esc`** để hủy. Không chiếm RAM/CPU khi không chụp.
+
+3. **Giữ máy luôn thức (kiểu Amphetamine):**
+   - Dùng trực tiếp `IOKit` của macOS (`0% CPU`, `0 MB RAM`).
+   - **Chạm 2 ngón tay trên trackpad (chuột phải)** vào `GODA.mac` trên thanh Menu Bar để bật/tắt ngay:
+     - Icon **nằm ngang** = Chế độ ngủ bình thường (TẮT).
+     - Icon **dựng dọc** = Luôn thức, không tắt màn hình (BẬT).
 
 ## Cài đặt nhanh (1 lệnh)
 
 ```bash
-git clone https://github.com/phannhatgoda/GODA-stats.git
-cd GODA-stats
+git clone https://github.com/phannhatgoda/GODA.mac.git
+cd GODA.mac
 chmod +x build.sh
 ./build.sh
-open /Applications/GODA-stats.app
+open /Applications/GODA.mac.app
 ```
 
-> Nếu chỉ muốn build ra thư mục `./build` mà chưa chép vào `/Applications`:
+> Nếu chỉ muốn build ra thư mục `./build`:
 > ```bash
 > ./build.sh --local
 > ```
@@ -37,8 +39,8 @@ open /Applications/GODA-stats.app
 ## Gỡ cài đặt
 
 ```bash
-pkill -x GODA-stats 2>/dev/null || true
-rm -rf /Applications/GODA-stats.app ~/Library/LaunchAgents/com.goda.stats.plist
+pkill -x GODA.mac 2>/dev/null || true
+rm -rf /Applications/GODA.mac.app ~/Library/LaunchAgents/com.goda.mac.plist
 ```
 
 ## Giấy phép
