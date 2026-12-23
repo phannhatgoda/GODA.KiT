@@ -1,0 +1,547 @@
+import AppKit
+import Darwin
+import Foundation
+
+struct SystemMetrics {
+    let cpuTotal: Int
+    let cpuUser: Int
+    let cpuSystem: Int
+
+    let ramUsedPct: Int
+    let ramUsedBytes: UInt64
+    let ramTotalBytes: UInt64
+    let ramAppBytes: UInt64
+    let ramWiredBytes: UInt64
+    let ramCompressedBytes: UInt64
+    let swapUsedBytes: UInt64
+    let pressureLevel: Int // 1 = Normal, 2 = Warn, 4 = Critical
+
+    let ssdUsedPct: Int
+    let ssdFreeBytes: UInt64
+    let ssdTotalBytes: UInt64
+}
+
+final class MetricsCollector {
+    private var prevUser: UInt64 = 0
+    private var prevSystem: UInt64 = 0
+    private var prevIdle: UInt64 = 0
+    private var prevNice: UInt64 = 0
+    private var hasPrevCPU = false
+
+    private var cachedSSD: (pct: Int, free: UInt64, total: UInt64) = (0, 0, 0)
+    private var lastSSDCheck: Date = .distantPast
+
+    func collect() -> SystemMetrics {
+        let cpu = readCPU()
+        let ram = readRAM()
+        let ssd = readSSD()
+
+        return SystemMetrics(
+            cpuTotal: cpu.total,
+            cpuUser: cpu.user,
+            cpuSystem: cpu.system,
+            ramUsedPct: ram.pct,
+            ramUsedBytes: ram.used,
+            ramTotalBytes: ram.total,
+            ramAppBytes: ram.app,
+            ramWiredBytes: ram.wired,
+            ramCompressedBytes: ram.compressed,
+            swapUsedBytes: ram.swapUsed,
+            pressureLevel: ram.pressure,
+            ssdUsedPct: ssd.pct,
+            ssdFreeBytes: ssd.free,
+            ssdTotalBytes: ssd.total
+        )
+    }
+
+    private func readCPU() -> (total: Int, user: Int, system: Int) {
+        var count = mach_msg_type_number_t(
+            MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride
+        )
+        var info = host_cpu_load_info_data_t()
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return (0, 0, 0) }
+
+        let user = UInt64(info.cpu_ticks.0)
+        let system = UInt64(info.cpu_ticks.1)
+        let idle = UInt64(info.cpu_ticks.2)
+        let nice = UInt64(info.cpu_ticks.3)
+
+        defer {
+            prevUser = user
+            prevSystem = system
+            prevIdle = idle
+            prevNice = nice
+            hasPrevCPU = true
+        }
+
+        guard hasPrevCPU else { return (0, 0, 0) }
+
+        let dUser = user >= prevUser ? user - prevUser : 0
+        let dSys = system >= prevSystem ? system - prevSystem : 0
+        let dIdle = idle >= prevIdle ? idle - prevIdle : 0
+        let dNice = nice >= prevNice ? nice - prevNice : 0
+        let total = dUser + dSys + dIdle + dNice
+        guard total > 0 else { return (0, 0, 0) }
+
+        let userPct = Int(round(Double(dUser + dNice) * 100.0 / Double(total)))
+        let sysPct = Int(round(Double(dSys) * 100.0 / Double(total)))
+        let totalPct = min(100, userPct + sysPct)
+        return (totalPct, userPct, sysPct)
+    }
+
+    private func readRAM() -> (
+        pct: Int, used: UInt64, total: UInt64,
+        app: UInt64, wired: UInt64, compressed: UInt64,
+        swapUsed: UInt64, pressure: Int
+    ) {
+        let totalBytes = ProcessInfo.processInfo.physicalMemory
+        var pageSize: vm_size_t = 0
+        host_page_size(mach_host_self(), &pageSize)
+        let ps = UInt64(pageSize)
+
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
+        )
+        var vmStats = vm_statistics64_data_t()
+        let kr = withUnsafeMutablePointer(to: &vmStats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS, totalBytes > 0 else {
+            return (0, 0, totalBytes, 0, 0, 0, 0, 1)
+        }
+
+        let internalPages = UInt64(vmStats.internal_page_count)
+        let purgeablePages = UInt64(vmStats.purgeable_count)
+        let appPages = internalPages >= purgeablePages ? (internalPages - purgeablePages) : 0
+
+        let appBytes = appPages * ps
+        let wiredBytes = UInt64(vmStats.wire_count) * ps
+        let compressedBytes = UInt64(vmStats.compressor_page_count) * ps
+        let usedBytes = min(totalBytes, appBytes + wiredBytes + compressedBytes)
+        let pct = Int(round(Double(usedBytes) * 100.0 / Double(totalBytes)))
+
+        var swap = xsw_usage()
+        var swapSize = MemoryLayout<xsw_usage>.stride
+        let swapUsed: UInt64 = sysctlbyname("vm.swapusage", &swap, &swapSize, nil, 0) == 0 ? swap.xsu_used : 0
+
+        var pressure: Int32 = 1
+        var pressureSize = MemoryLayout<Int32>.stride
+        _ = sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &pressureSize, nil, 0)
+
+        return (pct, usedBytes, totalBytes, appBytes, wiredBytes, compressedBytes, swapUsed, Int(pressure))
+    }
+
+    private func readSSD() -> (pct: Int, free: UInt64, total: UInt64) {
+        let now = Date()
+        if now.timeIntervalSince(lastSSDCheck) < 15, cachedSSD.total > 0 {
+            return cachedSSD
+        }
+        lastSSDCheck = now
+
+        let url = URL(fileURLWithPath: "/")
+        if let vals = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]),
+           let total = vals.volumeTotalCapacity, total > 0 {
+            let totalU64 = UInt64(total)
+            let availU64 = UInt64(max(0, vals.volumeAvailableCapacityForImportantUsage ?? 0))
+            let usedU64 = totalU64 >= availU64 ? (totalU64 - availU64) : 0
+            let pct = Int(round(Double(usedU64) * 100.0 / Double(totalU64)))
+            cachedSSD = (pct, availU64, totalU64)
+        }
+        return cachedSSD
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private let collector = MetricsCollector()
+    private var timer: Timer?
+    private var lastMetrics: SystemMetrics?
+
+    private let appName = "GODA-stats"
+    private let appVersion = "1.0.0"
+    private let repoURLString = "https://github.com/phannhatgoda/GODA-stats"
+    private let launchAgentLabel = "com.goda.stats"
+
+    private let intervalKey = "RefreshIntervalSeconds"
+    private let showSSDKey = "ShowSSD"
+    private let showRAMKey = "ShowRAM"
+    private let showCPUKey = "ShowCPU"
+
+    private let ssdItem = NSMenuItem(title: "SSD: ...", action: nil, keyEquivalent: "")
+    private let ramItem = NSMenuItem(title: "RAM: ...", action: nil, keyEquivalent: "")
+    private let ramDetailItem = NSMenuItem(title: "   ...", action: nil, keyEquivalent: "")
+    private let swapItem = NSMenuItem(title: "   Swap: ...", action: nil, keyEquivalent: "")
+    private let cpuItem = NSMenuItem(title: "CPU: ...", action: nil, keyEquivalent: "")
+
+    private var toggleSSDItem: NSMenuItem!
+    private var toggleRAMItem: NSMenuItem!
+    private var toggleCPUItem: NSMenuItem!
+    private var intervalItems: [Int: NSMenuItem] = [:]
+    private var launchAtLoginItem: NSMenuItem!
+
+    private var refreshInterval: Int {
+        get {
+            let saved = UserDefaults.standard.integer(forKey: intervalKey)
+            return [2, 3, 5].contains(saved) ? saved : 3
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: intervalKey)
+            updateIntervalCheckmarks()
+            scheduleTimer()
+        }
+    }
+
+    private var showSSD: Bool {
+        get {
+            UserDefaults.standard.object(forKey: showSSDKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: showSSDKey)
+        }
+    }
+
+    private var showRAM: Bool {
+        get {
+            UserDefaults.standard.object(forKey: showRAMKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: showRAMKey)
+        }
+    }
+
+    private var showCPU: Bool {
+        get {
+            UserDefaults.standard.object(forKey: showCPUKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: showCPUKey)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        setupMenu()
+        _ = collector.collect() // prime CPU delta
+        updateUI()
+        scheduleTimer()
+    }
+
+    private func setupMenu() {
+        let menu = NSMenu()
+
+        for item in [ssdItem, ramItem, ramDetailItem, swapItem, cpuItem] {
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Metric visibility toggles (1, 2, or all 3)
+        let displayMenu = NSMenu()
+        toggleSSDItem = NSMenuItem(title: "SSD", action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        toggleSSDItem.target = self
+        toggleSSDItem.tag = 1
+
+        toggleRAMItem = NSMenuItem(title: "RAM", action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        toggleRAMItem.target = self
+        toggleRAMItem.tag = 2
+
+        toggleCPUItem = NSMenuItem(title: "CPU", action: #selector(toggleMetric(_:)), keyEquivalent: "")
+        toggleCPUItem.target = self
+        toggleCPUItem.tag = 3
+
+        displayMenu.addItem(toggleSSDItem)
+        displayMenu.addItem(toggleRAMItem)
+        displayMenu.addItem(toggleCPUItem)
+
+        let displayParent = NSMenuItem(title: "Hiển thị trên thanh Menu", action: nil, keyEquivalent: "")
+        displayParent.submenu = displayMenu
+        menu.addItem(displayParent)
+        updateDisplayCheckmarks()
+
+        // Refresh interval submenu
+        let intervalMenu = NSMenu()
+        for sec in [2, 3, 5] {
+            let item = NSMenuItem(title: "\(sec) giây", action: #selector(selectInterval(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = sec
+            intervalMenu.addItem(item)
+            intervalItems[sec] = item
+        }
+        let intervalParent = NSMenuItem(title: "Tốc độ cập nhật", action: nil, keyEquivalent: "")
+        intervalParent.submenu = intervalMenu
+        menu.addItem(intervalParent)
+        updateIntervalCheckmarks()
+
+        // Launch at login toggle
+        launchAtLoginItem = NSMenuItem(
+            title: "Khởi động cùng macOS",
+            action: #selector(toggleLaunchAtLogin),
+            keyEquivalent: ""
+        )
+        launchAtLoginItem.target = self
+        launchAtLoginItem.state = isLaunchAtLoginEnabled() ? .on : .off
+        menu.addItem(launchAtLoginItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let amItem = NSMenuItem(title: "Mở Activity Monitor", action: #selector(openActivityMonitor), keyEquivalent: "")
+        amItem.target = self
+        menu.addItem(amItem)
+
+        let aboutItem = NSMenuItem(title: "Giới thiệu \(appName)", action: #selector(showAbout), keyEquivalent: "")
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
+        let quitItem = NSMenuItem(title: "Thoát \(appName)", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        let interval = TimeInterval(refreshInterval)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateUI()
+            }
+        }
+        t.tolerance = min(0.5, interval * 0.25)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func updateUI() {
+        let m = collector.collect()
+        lastMetrics = m
+        refreshStatusBarImage(with: m)
+
+        ssdItem.title = String(
+            format: "SSD: %d%% đã dùng (còn %@ / %@)",
+            m.ssdUsedPct, formatDecimalGB(m.ssdFreeBytes), formatDecimalGB(m.ssdTotalBytes)
+        )
+
+        let pressureText: String
+        switch m.pressureLevel {
+        case 2: pressureText = "Vàng (Cảnh báo)"
+        case 4: pressureText = "Đỏ (Thiếu RAM)"
+        default: pressureText = "Xanh (Ổn định)"
+        }
+
+        ramItem.title = String(
+            format: "RAM: %d%% (%@ / %@) • %@",
+            m.ramUsedPct, formatBinaryGB(m.ramUsedBytes), formatBinaryGB(m.ramTotalBytes), pressureText
+        )
+        ramDetailItem.title = String(
+            format: "   App: %@ | Wired: %@ | Nén: %@",
+            formatBinaryGB(m.ramAppBytes), formatBinaryGB(m.ramWiredBytes), formatBinaryGB(m.ramCompressedBytes)
+        )
+        swapItem.title = "   Swap: \(formatBinaryMBorGB(m.swapUsedBytes))"
+
+        cpuItem.title = String(
+            format: "CPU: %d%% (User %d%% • System %d%%)",
+            m.cpuTotal, m.cpuUser, m.cpuSystem
+        )
+    }
+
+    private func refreshStatusBarImage(with m: SystemMetrics) {
+        var cols: [(String, String)] = []
+        if showSSD { cols.append(("\(m.ssdUsedPct)%", "SSD")) }
+        if showRAM { cols.append(("\(m.ramUsedPct)%", "RAM")) }
+        if showCPU { cols.append(("\(m.cpuTotal)%", "CPU")) }
+        if cols.isEmpty {
+            cols = [("\(m.cpuTotal)%", "CPU")]
+        }
+
+        if let button = statusItem.button {
+            button.image = renderStatusImage(cols: cols)
+            button.imagePosition = .imageOnly
+        }
+    }
+
+    private func renderStatusImage(cols: [(String, String)]) -> NSImage {
+        let colWidth: CGFloat = 31
+        let spacing: CGFloat = 3
+        let count = CGFloat(cols.count)
+        let totalWidth = colWidth * count + spacing * max(0, count - 1)
+        let height: CGFloat = 22
+
+        let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
+            let para = NSMutableParagraphStyle()
+            para.alignment = .center
+
+            let valAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
+                .foregroundColor: NSColor.black,
+                .paragraphStyle: para
+            ]
+            let lblAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 7.5, weight: .medium),
+                .foregroundColor: NSColor.black,
+                .paragraphStyle: para
+            ]
+
+            for (idx, col) in cols.enumerated() {
+                let x = CGFloat(idx) * (colWidth + spacing)
+                NSString(string: col.0).draw(
+                    in: NSRect(x: x, y: 9.5, width: colWidth, height: 11.5),
+                    withAttributes: valAttrs
+                )
+                NSString(string: col.1).draw(
+                    in: NSRect(x: x, y: 1.0, width: colWidth, height: 9.5),
+                    withAttributes: lblAttrs
+                )
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    private func updateDisplayCheckmarks() {
+        let enabledCount = [showSSD, showRAM, showCPU].filter { $0 }.count
+        toggleSSDItem.state = showSSD ? .on : .off
+        toggleRAMItem.state = showRAM ? .on : .off
+        toggleCPUItem.state = showCPU ? .on : .off
+
+        // Prevent unchecking the last remaining visible metric
+        toggleSSDItem.isEnabled = !(showSSD && enabledCount == 1)
+        toggleRAMItem.isEnabled = !(showRAM && enabledCount == 1)
+        toggleCPUItem.isEnabled = !(showCPU && enabledCount == 1)
+    }
+
+    @objc private func toggleMetric(_ sender: NSMenuItem) {
+        let enabledCount = [showSSD, showRAM, showCPU].filter { $0 }.count
+        switch sender.tag {
+        case 1:
+            if showSSD && enabledCount == 1 { return }
+            showSSD.toggle()
+        case 2:
+            if showRAM && enabledCount == 1 { return }
+            showRAM.toggle()
+        case 3:
+            if showCPU && enabledCount == 1 { return }
+            showCPU.toggle()
+        default:
+            return
+        }
+        updateDisplayCheckmarks()
+        if let m = lastMetrics {
+            refreshStatusBarImage(with: m)
+        }
+    }
+
+    private func formatDecimalGB(_ bytes: UInt64) -> String {
+        let gb = Double(bytes) / 1_000_000_000.0
+        return String(format: "%.1f GB", gb)
+    }
+
+    private func formatBinaryGB(_ bytes: UInt64) -> String {
+        let gb = Double(bytes) / 1_073_741_824.0
+        return String(format: "%.1f GB", gb)
+    }
+
+    private func formatBinaryMBorGB(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / 1_048_576.0
+        if mb >= 1024 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        return String(format: "%.0f MB", mb)
+    }
+
+    private func updateIntervalCheckmarks() {
+        let current = refreshInterval
+        for (sec, item) in intervalItems {
+            item.state = (sec == current) ? .on : .off
+        }
+    }
+
+    @objc private func selectInterval(_ sender: NSMenuItem) {
+        refreshInterval = sender.tag
+    }
+
+    private var launchAgentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
+    }
+
+    private func isLaunchAtLoginEnabled() -> Bool {
+        FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let fm = FileManager.default
+        if isLaunchAtLoginEnabled() {
+            try? fm.removeItem(at: launchAgentURL)
+            launchAtLoginItem.state = .off
+        } else {
+            let execPath = Bundle.main.executablePath ?? "/Applications/GODA-stats.app/Contents/MacOS/GODA-stats"
+            let plist: [String: Any] = [
+                "Label": launchAgentLabel,
+                "ProgramArguments": [execPath],
+                "RunAtLoad": true,
+                "KeepAlive": false
+            ]
+            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? fm.createDirectory(at: launchAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: launchAgentURL)
+                launchAtLoginItem.state = .on
+            }
+        }
+    }
+
+    @objc private func openActivityMonitor() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+    }
+
+    @objc private func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "\(appName) v\(appVersion)"
+        alert.informativeText = """
+        Ứng dụng macOS native siêu nhẹ hiển thị nhanh SSD, RAM và CPU trên thanh Menu Bar.
+
+        • RAM tính theo chuẩn Activity Monitor (App + Wired + Nén), kèm trạng thái áp lực RAM.
+        • Tùy chọn hiển thị 1, 2 hoặc cả 3 chỉ số trên thanh Menu Bar.
+        • Không chạy nền nặng, không vẽ biểu đồ GPU liên tục.
+
+        Tác giả: Phan Nhat (GODA)
+        GitHub: \(repoURLString)
+        Giấy phép: MIT License
+        """
+        alert.addButton(withTitle: "Đóng")
+        alert.addButton(withTitle: "Mở GitHub")
+
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn, let url = URL(string: repoURLString) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApplication.shared.terminate(nil)
+    }
+}
+
+@main
+@MainActor
+struct GODAStatsApp {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
