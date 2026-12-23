@@ -1,6 +1,6 @@
 # GODA.mac
 
-Bộ tiện ích **3-trong-1** cho macOS viết hoàn toàn bằng Swift native (~300 KB), siêu nhẹ trên thanh Menu Bar — thay thế cùng lúc **State** + **Lightshot** + **Amphetamine**.
+Bộ tiện ích **4-trong-1** cho macOS viết hoàn toàn bằng Swift native, siêu nhẹ trên thanh Menu Bar — thay thế cùng lúc **State** + **Lightshot** + **Amphetamine** + **Bộ gõ Tiếng Việt (Telex)**.
 
 ## Tính năng nổi bật
 
@@ -17,9 +17,15 @@ Bộ tiện ích **3-trong-1** cho macOS viết hoàn toàn bằng Swift native 
 
 3. **Giữ máy luôn thức (kiểu Amphetamine):**
    - Dùng trực tiếp `IOKit` của macOS (`0% CPU`, `0 MB RAM`).
-   - **Chạm 2 ngón tay trên trackpad (chuột phải)** vào `GODA.mac` trên thanh Menu Bar để bật/tắt ngay:
+   - Icon đặt ở **đầu bên phải** (tách biệt hẳn với icon Chụp màn hình ở đầu bên trái). **Chạm 2 ngón tay (chuột phải)** vào icon để bật/tắt ngay:
      - Icon **nằm ngang** = Chế độ ngủ bình thường (TẮT).
      - Icon **dựng dọc** = Luôn thức, không tắt màn hình (BẬT).
+
+4. **Bộ gõ Tiếng Việt (GODA-Telex):**
+   - Tích hợp sẵn ngay trong menu (tắt mặc định để không xung đột nếu bạn đang chạy bộ gõ khác; bật lên sẽ hiện ký hiệu `V`/`E` nhỏ gọn trên thanh Menu Bar).
+   - Hỗ trợ đầy đủ Telex, bỏ dấu tự do, ghép dấu thông minh (gõ `choxo` -> `chỗ`, `tooi` -> `tôi`, xóa `Backspace` rồi gõ lại không bị kẹt chữ tiếng Anh).
+   - Tự động khôi phục kết nối nếu macOS tạm ngắt event tap khi chạy tác vụ nặng.
+   - Đổi nhanh **Tiếng Việt (V) ↔ Tiếng Anh (E)** bằng **`⌥Z`** hoặc chạm 2 ngón vào ký hiệu `V`/`E`.
 
 ## Cài đặt nhanh (1 lệnh)
 

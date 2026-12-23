@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.mac"
-    private let appVersion = "2.1.0"
+    private let appVersion = "2.2.0"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
     private let launchAgentLabel = "com.goda.mac"
 
@@ -282,9 +282,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let showRAMKey = "ShowRAM"
     private let showCPUKey = "ShowCPU"
     private let hotkeyKey = "ScreenshotHotkeyPreset"
+    private let imeEnabledKey = "VietnameseIMEEnabled"
 
-    private var screenshotHitRange: ClosedRange<CGFloat>?
+    private var screenshotXRange: ClosedRange<CGFloat>?
+    private var imeBadgeXRange: ClosedRange<CGFloat>?
+    private var awakeXRange: ClosedRange<CGFloat>?
+    private var lastImageWidth: CGFloat = 0
 
+    private var imeMenuItem: NSMenuItem!
+    private var imeSwitchModeItem: NSMenuItem!
     private var keepAwakeMenuItem: NSMenuItem!
     private var captureMenuItem: NSMenuItem!
     private var hotkeyItems: [HotkeyPreset: NSMenuItem] = [:]
@@ -354,6 +360,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var imeEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: imeEnabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: imeEnabledKey) }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -364,6 +375,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupMenu()
         applyHotkey()
+
+        VietnameseIMEManager.shared.onModeChanged = { [weak self] _ in
+            Task { @MainActor in
+                self?.updateIMEMenuItems()
+                if let m = self?.lastMetrics {
+                    self?.refreshStatusBarImage(with: m)
+                }
+            }
+        }
+        if imeEnabled {
+            if !VietnameseIMEManager.shared.start(promptIfNeeded: false) {
+                imeEnabled = false
+            }
+            updateIMEMenuItems()
+        }
+
         _ = collector.collect() // prime CPU delta
         updateUI()
         scheduleTimer()
@@ -372,14 +399,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         KeepAwakeManager.shared.disable()
         GlobalHotkeyManager.shared.unregister()
+        VietnameseIMEManager.shared.stop()
     }
 
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else { return }
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
-            let localPt = sender.convert(event.locationInWindow, from: nil)
-            if let range = screenshotHitRange, range.contains(localPt.x) {
+            // Convert global mouse screen coordinates -> button local coordinates accurately
+            let localX: CGFloat
+            if let win = sender.window {
+                let winPt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+                localX = sender.convert(winPt, from: nil).x
+            } else {
+                localX = sender.convert(event.locationInWindow, from: nil).x
+            }
+            // Account for centered image inset inside NSStatusBarButton
+            let imgOriginX = max(0, (sender.bounds.width - lastImageWidth) / 2.0)
+            let imgX = localX - imgOriginX
+
+            if let r = screenshotXRange, r.contains(imgX) {
                 ScreenshotManager.shared.startCapture()
+            } else if let r = imeBadgeXRange, r.contains(imgX) {
+                _ = VietnameseIMEManager.shared.toggleVietnameseMode()
             } else {
                 toggleKeepAwake()
             }
@@ -402,6 +443,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keepAwakeMenuItem = NSMenuItem(title: "Giữ máy luôn thức: TẮT (Chạm 2 ngón)", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwakeMenuItem.target = self
         menu.addItem(keepAwakeMenuItem)
+
+        // Vietnamese IME (GODA-Telex)
+        imeMenuItem = NSMenuItem(title: "Bộ gõ Tiếng Việt (GODA-Telex): Đang TẮT", action: #selector(toggleIMEEnabled), keyEquivalent: "")
+        imeMenuItem.target = self
+        menu.addItem(imeMenuItem)
+
+        imeSwitchModeItem = NSMenuItem(title: "   Chế độ gõ: Tiếng Việt (V)  •  ⌥Z để đổi", action: #selector(switchIMEMode), keyEquivalent: "")
+        imeSwitchModeItem.target = self
+        imeSwitchModeItem.isHidden = true
+        menu.addItem(imeSwitchModeItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -500,6 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         dropdownMenu = menu
         updateKeepAwakeMenuItem()
+        updateIMEMenuItems()
     }
 
     private func scheduleTimer() {
@@ -555,54 +607,158 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if showCPU { cols.append(("\(m.cpuTotal)%", "CPU")) }
 
         let drawShot = showScreenshotIcon
-        let drawPill = showAwakeIcon || (!drawShot && cols.isEmpty)
+        let drawIME = VietnameseIMEManager.shared.isRunning
+        let drawPill = showAwakeIcon || (!drawShot && !drawIME && cols.isEmpty)
         let isAwake = KeepAwakeManager.shared.isAwake
+        let isVN = VietnameseIMEManager.shared.isVietnameseMode
 
         if let button = statusItem.button {
-            button.image = renderStatusImage(cols: cols, showShot: drawShot, showPill: drawPill, isAwake: isAwake)
+            button.image = renderStatusImage(
+                cols: cols,
+                showShot: drawShot,
+                showIME: drawIME,
+                isVN: isVN,
+                showPill: drawPill,
+                isAwake: isAwake
+            )
             button.imagePosition = .imageOnly
         }
     }
 
-    private func renderStatusImage(cols: [(String, String)], showShot: Bool, showPill: Bool, isAwake: Bool) -> NSImage {
+    /// Layout: [Screenshot Icon]  [SSD | RAM | CPU]  [V/E Badge]  [Keep Awake Pill]
+    /// Separating Screenshot (far left) and Keep Awake (far right) eliminates accidental clicks!
+    private func renderStatusImage(
+        cols: [(String, String)],
+        showShot: Bool,
+        showIME: Bool,
+        isVN: Bool,
+        showPill: Bool,
+        isAwake: Bool
+    ) -> NSImage {
         let colWidth: CGFloat = 31
-        let spacing: CGFloat = 3
-        let shotWidth: CGFloat = showShot ? 20 : 0
-        let shotGap: CGFloat = (showShot && (showPill || !cols.isEmpty)) ? 4 : 0
-        let pillWidth: CGFloat = showPill ? 18 : 0
-        let pillGap: CGFloat = (showPill && !cols.isEmpty) ? 4 : 0
-        let colsWidth = cols.isEmpty ? 0 : (colWidth * CGFloat(cols.count) + spacing * CGFloat(max(0, cols.count - 1)))
-        let totalWidth = max(20, shotWidth + shotGap + pillWidth + pillGap + colsWidth)
-        let height: CGFloat = 22
+        let colSpacing: CGFloat = 3
+        let gap: CGFloat = 6
 
-        // Record hit-test X range for right-click on Screenshot icon (accounting for standard status button padding)
+        let shotWidth: CGFloat = showShot ? 20 : 0
+        let colsWidth: CGFloat = cols.isEmpty ? 0 : (colWidth * CGFloat(cols.count) + colSpacing * CGFloat(max(0, cols.count - 1)))
+        let imeWidth: CGFloat = showIME ? 18 : 0
+        let pillWidth: CGFloat = showPill ? 18 : 0
+
+        var segments: [CGFloat] = []
+        if shotWidth > 0 { segments.append(shotWidth) }
+        if colsWidth > 0 { segments.append(colsWidth) }
+        if imeWidth > 0 { segments.append(imeWidth) }
+        if pillWidth > 0 { segments.append(pillWidth) }
+
+        let totalWidth = max(20, segments.reduce(0, +) + gap * CGFloat(max(0, segments.count - 1)))
+        let height: CGFloat = 22
+        lastImageWidth = totalWidth
+
+        // Reset hit-test ranges
+        screenshotXRange = nil
+        imeBadgeXRange = nil
+        awakeXRange = nil
+
+        var curX: CGFloat = 0
+        let shotX: CGFloat = curX
         if showShot {
-            screenshotHitRange = 0...(shotWidth + 6)
-        } else {
-            screenshotHitRange = nil
+            screenshotXRange = (-6)...(curX + shotWidth + gap / 2)
+            curX += shotWidth + (colsWidth > 0 || imeWidth > 0 || pillWidth > 0 ? gap : 0)
+        }
+        let colsX: CGFloat = curX
+        if colsWidth > 0 {
+            curX += colsWidth + (imeWidth > 0 || pillWidth > 0 ? gap : 0)
+        }
+        let imeX: CGFloat = curX
+        if showIME {
+            imeBadgeXRange = (curX - gap / 2)...(curX + imeWidth + gap / 2)
+            curX += imeWidth + (pillWidth > 0 ? gap : 0)
+        }
+        let pillX: CGFloat = curX
+        if showPill {
+            awakeXRange = (curX - gap / 2)...(totalWidth + 6)
         }
 
         let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
-            var xOffset: CGFloat = 0
-
-            // 1. Screenshot icon (viewfinder / camera)
+            // 1. Far Left: Screenshot viewfinder icon
             if showShot {
                 if let sym = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Chụp màn hình") {
                     let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
                     if let styled = sym.withSymbolConfiguration(cfg) {
                         let s = styled.size
-                        let ix = xOffset + (shotWidth - s.width) / 2
+                        let ix = shotX + (shotWidth - s.width) / 2
                         let iy = (height - s.height) / 2
                         styled.draw(in: NSRect(x: ix, y: iy, width: s.width, height: s.height))
                     }
                 }
-                xOffset += shotWidth + shotGap
             }
 
-            // 2. Amphetamine-style pill icon (horizontal = OFF, vertical = ON)
+            // 2. Middle: SSD / RAM / CPU columns
+            if !cols.isEmpty {
+                let para = NSMutableParagraphStyle()
+                para.alignment = .center
+
+                let valAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
+                    .foregroundColor: NSColor.black,
+                    .paragraphStyle: para
+                ]
+                let lblAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 7.5, weight: .medium),
+                    .foregroundColor: NSColor.black,
+                    .paragraphStyle: para
+                ]
+
+                for (idx, col) in cols.enumerated() {
+                    let x = colsX + CGFloat(idx) * (colWidth + colSpacing)
+                    NSString(string: col.0).draw(
+                        in: NSRect(x: x, y: 9.5, width: colWidth, height: 11.5),
+                        withAttributes: valAttrs
+                    )
+                    NSString(string: col.1).draw(
+                        in: NSRect(x: x, y: 1.0, width: colWidth, height: 9.5),
+                        withAttributes: lblAttrs
+                    )
+                }
+            }
+
+            // 3. Optional Vietnamese IME badge (V / E)
+            if showIME {
+                let badgeRect = NSRect(x: imeX + 1, y: 3.5, width: imeWidth - 2, height: 15)
+                let bg = NSBezierPath(roundedRect: badgeRect, xRadius: 3.5, yRadius: 3.5)
+                if isVN {
+                    NSColor.black.setFill()
+                    bg.fill()
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current?.compositingOperation = .clear
+                    let para = NSMutableParagraphStyle()
+                    para.alignment = .center
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+                        .foregroundColor: NSColor.black,
+                        .paragraphStyle: para
+                    ]
+                    NSString(string: "V").draw(in: NSRect(x: imeX + 1, y: 4.5, width: imeWidth - 2, height: 13), withAttributes: attrs)
+                    NSGraphicsContext.restoreGraphicsState()
+                } else {
+                    bg.lineWidth = 1.2
+                    NSColor.black.setStroke()
+                    bg.stroke()
+                    let para = NSMutableParagraphStyle()
+                    para.alignment = .center
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+                        .foregroundColor: NSColor.black,
+                        .paragraphStyle: para
+                    ]
+                    NSString(string: "E").draw(in: NSRect(x: imeX + 1, y: 4.5, width: imeWidth - 2, height: 13), withAttributes: attrs)
+                }
+            }
+
+            // 4. Far Right: Amphetamine-style pill icon (horizontal = OFF, vertical = ON)
             if showPill {
                 let d: CGFloat = 14.5
-                let cx = xOffset + pillWidth / 2
+                let cx = pillX + pillWidth / 2
                 let cy = height / 2
                 let r = d / 2
                 let circleRect = NSRect(x: cx - r, y: cy - r, width: d, height: d)
@@ -622,42 +778,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 NSBezierPath(rect: gapRect).fill()
                 NSGraphicsContext.restoreGraphicsState()
-
-                xOffset += pillWidth + pillGap
             }
 
-            // 3. Stats columns
-            if !cols.isEmpty {
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-
-                let valAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
-                    .foregroundColor: NSColor.black,
-                    .paragraphStyle: para
-                ]
-                let lblAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 7.5, weight: .medium),
-                    .foregroundColor: NSColor.black,
-                    .paragraphStyle: para
-                ]
-
-                for (idx, col) in cols.enumerated() {
-                    let x = xOffset + CGFloat(idx) * (colWidth + spacing)
-                    NSString(string: col.0).draw(
-                        in: NSRect(x: x, y: 9.5, width: colWidth, height: 11.5),
-                        withAttributes: valAttrs
-                    )
-                    NSString(string: col.1).draw(
-                        in: NSRect(x: x, y: 1.0, width: colWidth, height: 9.5),
-                        withAttributes: lblAttrs
-                    )
-                }
-            }
             return true
         }
         image.isTemplate = true
         return image
+    }
+
+    private func updateIMEMenuItems() {
+        let running = VietnameseIMEManager.shared.isRunning
+        let isVN = VietnameseIMEManager.shared.isVietnameseMode
+        imeMenuItem.title = running
+            ? "Bộ gõ Tiếng Việt (GODA-Telex): Đang BẬT"
+            : "Bộ gõ Tiếng Việt (GODA-Telex): Đang TẮT"
+        imeMenuItem.state = running ? .on : .off
+        imeSwitchModeItem.isHidden = !running
+        imeSwitchModeItem.title = isVN
+            ? "   Chế độ gõ: Tiếng Việt (V)  •  ⌥Z để đổi"
+            : "   Chế độ gõ: Tiếng Anh (E)  •  ⌥Z để đổi"
+    }
+
+    @objc private func toggleIMEEnabled() {
+        if VietnameseIMEManager.shared.isRunning {
+            VietnameseIMEManager.shared.stop()
+            imeEnabled = false
+        } else {
+            if VietnameseIMEManager.shared.start(promptIfNeeded: true) {
+                imeEnabled = true
+            } else {
+                imeEnabled = false
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "Cần cấp quyền Trợ năng (Accessibility)"
+                alert.informativeText = "Để bật bộ gõ Tiếng Việt GODA-Telex, hãy vào Cài đặt hệ thống -> Quyền riêng tư & Bảo mật -> Trợ năng (Accessibility) và bật công tắc cho GODA.mac, sau đó bấm bật lại trong menu."
+                alert.addButton(withTitle: "Mở Cài đặt Trợ năng")
+                alert.addButton(withTitle: "Đóng")
+                if alert.runModal() == .alertFirstButtonReturn,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        updateIMEMenuItems()
+        if let m = lastMetrics {
+            refreshStatusBarImage(with: m)
+        }
+    }
+
+    @objc private func switchIMEMode() {
+        _ = VietnameseIMEManager.shared.toggleVietnameseMode()
     }
 
     private func updateKeepAwakeMenuItem() {
@@ -813,11 +984,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .informational
         alert.messageText = "\(appName) v\(appVersion)"
         alert.informativeText = """
-        Bộ tiện ích macOS native siêu nhẹ 3-trong-1 trên thanh Menu Bar:
+        Bộ tiện ích macOS native siêu nhẹ 4-trong-1 trên thanh Menu Bar:
 
         1. Theo dõi SSD / RAM / CPU (chuẩn Activity Monitor, tùy chọn hiện 1–3 chỉ số).
-        2. Chụp màn hình & vẽ ghi chú nhanh kiểu Lightshot (phím tắt toàn cục, ⌘C copy, ⌘S lưu).
-        3. Giữ máy luôn thức kiểu Amphetamine (chạm 2 ngón / chuột phải vào icon để bật/tắt ngay).
+        2. Chụp màn hình & vẽ ghi chú nhanh kiểu Lightshot (chạm 2 ngón vào icon bên trái hoặc ⇧⌘9).
+        3. Giữ máy luôn thức kiểu Amphetamine (chạm 2 ngón vào icon bên phải).
+        4. Bộ gõ Tiếng Việt GODA-Telex tích hợp (tự động khôi phục khi macOS timeout, hỗ trợ bỏ dấu tự do, sửa mượt kiểu choxo -> chỗ, xóa Backspace gõ lại không kẹt, đổi V/E nhanh bằng ⌥Z).
 
         Tác giả: Phan Nhat (GODA)
         GitHub: \(repoURLString)
