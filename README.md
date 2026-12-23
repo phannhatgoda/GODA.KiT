@@ -21,11 +21,10 @@ Bộ tiện ích **4-trong-1** cho macOS viết hoàn toàn bằng Swift native,
      - Icon **nằm ngang** = Chế độ ngủ bình thường (TẮT).
      - Icon **dựng dọc** = Luôn thức, không tắt màn hình (BẬT).
 
-4. **Bộ gõ Tiếng Việt (GODA-Telex):**
-   - Tích hợp sẵn ngay trong menu (tắt mặc định để không xung đột nếu bạn đang chạy bộ gõ khác; bật lên sẽ hiện ký hiệu `V`/`E` nhỏ gọn trên thanh Menu Bar).
-   - Hỗ trợ đầy đủ Telex, bỏ dấu tự do, ghép dấu thông minh (gõ `choxo` -> `chỗ`, `tooi` -> `tôi`, xóa `Backspace` rồi gõ lại không bị kẹt chữ tiếng Anh).
-   - Tự động khôi phục kết nối nếu macOS tạm ngắt event tap khi chạy tác vụ nặng.
-   - Đổi nhanh **Tiếng Việt (V) ↔ Tiếng Anh (E)** bằng **`⌥Z`** hoặc chạm 2 ngón vào ký hiệu `V`/`E`.
+4. **Bộ gõ Tiếng Việt (`Telex` & `VNI`) + Lịch sử Clipboard:**
+   - Menu con cài đặt đầy đủ: **Kiểu gõ (`Telex` / `VNI`)**, **Kiểu bỏ dấu (`Mới` / `Cũ`)**, **Tắt bộ gõ riêng theo từng ứng dụng**, **Gõ tắt tùy chỉnh** (`ko → không`, `dc → được`..., chỉnh sửa trực tiếp qua file `macros.txt`), và **Lịch sử Clipboard** (15 mục gần nhất, 0% CPU thêm).
+   - **Tự động sửa lỗi thông minh (kiểu Laban):** tự động nâng `ưo → ươ` (`dduwjoc → được`, `nguwfoi → người`), tự khôi phục từ tiếng Anh khi gõ nhầm dấu (`lâban → laban`, `gôgle → google`, `sẻver → server`), sửa mượt `choxo → chỗ`, `tooi → tôi`, xóa `Backspace` không kẹt chữ.
+   - Tự động khôi phục kết nối nếu macOS tạm ngắt event tap. Đổi nhanh **`V ↔ E`** bằng **`⌥Z`** hoặc chạm 2 ngón vào ký hiệu `V`/`E`.
 
 ## Cài đặt nhanh (1 lệnh)
 

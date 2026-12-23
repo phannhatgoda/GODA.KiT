@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.mac"
-    private let appVersion = "2.2.0"
+    private let appVersion = "2.3.0"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
     private let launchAgentLabel = "com.goda.mac"
 
@@ -283,14 +283,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let showCPUKey = "ShowCPU"
     private let hotkeyKey = "ScreenshotHotkeyPreset"
     private let imeEnabledKey = "VietnameseIMEEnabled"
+    private let imeMethodKey = "VietnameseIMEMethod"
+    private let imeToneKey = "VietnameseIMEToneStyle"
+    private let imeAutoFixKey = "VietnameseIMEAutoFix"
+    private let imeMacrosKey = "VietnameseIMEMacrosEnabled"
+    private let imeExcludedAppsKey = "VietnameseIMEExcludedApps"
 
     private var screenshotXRange: ClosedRange<CGFloat>?
     private var imeBadgeXRange: ClosedRange<CGFloat>?
     private var awakeXRange: ClosedRange<CGFloat>?
     private var lastImageWidth: CGFloat = 0
 
-    private var imeMenuItem: NSMenuItem!
+    private var imeParentItem: NSMenuItem!
+    private var imeEnableItem: NSMenuItem!
     private var imeSwitchModeItem: NSMenuItem!
+    private var imeExcludeFrontAppItem: NSMenuItem!
+    private var imeMethodItems: [InputMethodType: NSMenuItem] = [:]
+    private var imeToneItems: [TonePlacementStyle: NSMenuItem] = [:]
+    private var imeAutoFixItem: NSMenuItem!
+    private var imeMacrosToggleItem: NSMenuItem!
+    private var clipboardMenu: NSMenu!
     private var keepAwakeMenuItem: NSMenuItem!
     private var captureMenuItem: NSMenuItem!
     private var hotkeyItems: [HotkeyPreset: NSMenuItem] = [:]
@@ -365,6 +377,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { UserDefaults.standard.set(newValue, forKey: imeEnabledKey) }
     }
 
+    private func loadIMESettings() {
+        let defaults = UserDefaults.standard
+        let method = InputMethodType(rawValue: defaults.integer(forKey: imeMethodKey)) ?? .telex
+        let tone = TonePlacementStyle(rawValue: defaults.integer(forKey: imeToneKey)) ?? .modern
+        let autoFix = defaults.object(forKey: imeAutoFixKey) as? Bool ?? true
+        let macrosOn = defaults.object(forKey: imeMacrosKey) as? Bool ?? true
+        let excluded = Set(defaults.stringArray(forKey: imeExcludedAppsKey) ?? [])
+
+        let ime = VietnameseIMEManager.shared
+        ime.inputMethod = method
+        ime.toneStyle = tone
+        ime.smartAutoFix = autoFix
+        ime.macrosEnabled = macrosOn
+        ime.excludedBundleIDs = excluded
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -373,6 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
+        loadIMESettings()
         setupMenu()
         applyHotkey()
 
@@ -425,6 +454,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 toggleKeepAwake()
             }
         } else {
+            updateIMEMenuItems()
+            rebuildClipboardMenu()
             statusItem.menu = dropdownMenu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
@@ -444,15 +475,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keepAwakeMenuItem.target = self
         menu.addItem(keepAwakeMenuItem)
 
-        // Vietnamese IME (GODA-Telex)
-        imeMenuItem = NSMenuItem(title: "Bộ gõ Tiếng Việt (GODA-Telex): Đang TẮT", action: #selector(toggleIMEEnabled), keyEquivalent: "")
-        imeMenuItem.target = self
-        menu.addItem(imeMenuItem)
+        // Vietnamese IME rich submenu
+        let imeMenu = NSMenu()
 
-        imeSwitchModeItem = NSMenuItem(title: "   Chế độ gõ: Tiếng Việt (V)  •  ⌥Z để đổi", action: #selector(switchIMEMode), keyEquivalent: "")
+        imeEnableItem = NSMenuItem(title: "Bật bộ gõ Tiếng Việt", action: #selector(toggleIMEEnabled), keyEquivalent: "")
+        imeEnableItem.target = self
+        imeMenu.addItem(imeEnableItem)
+
+        imeSwitchModeItem = NSMenuItem(title: "Tiếng Việt  (⌥Z)", action: #selector(switchIMEMode), keyEquivalent: "")
         imeSwitchModeItem.target = self
-        imeSwitchModeItem.isHidden = true
-        menu.addItem(imeSwitchModeItem)
+        imeMenu.addItem(imeSwitchModeItem)
+
+        imeExcludeFrontAppItem = NSMenuItem(title: "Tắt bộ gõ cho ứng dụng hiện tại", action: #selector(toggleExcludeFrontmostApp), keyEquivalent: "")
+        imeExcludeFrontAppItem.target = self
+        imeMenu.addItem(imeExcludeFrontAppItem)
+
+        imeMenu.addItem(NSMenuItem.separator())
+
+        // Kiểu gõ: Telex / VNI
+        let methodMenu = NSMenu()
+        for m in InputMethodType.allCases {
+            let item = NSMenuItem(title: m.title, action: #selector(selectIMEMethod(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = m.rawValue
+            methodMenu.addItem(item)
+            imeMethodItems[m] = item
+        }
+        let methodParent = NSMenuItem(title: "Kiểu gõ", action: nil, keyEquivalent: "")
+        methodParent.submenu = methodMenu
+        imeMenu.addItem(methodParent)
+
+        // Kiểu bỏ dấu: Mới / Cũ
+        let toneMenu = NSMenu()
+        for t in TonePlacementStyle.allCases {
+            let item = NSMenuItem(title: t.title, action: #selector(selectIMEToneStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = t.rawValue
+            toneMenu.addItem(item)
+            imeToneItems[t] = item
+        }
+        let toneParent = NSMenuItem(title: "Kiểu bỏ dấu", action: nil, keyEquivalent: "")
+        toneParent.submenu = toneMenu
+        imeMenu.addItem(toneParent)
+
+        // Tự động sửa lỗi thông minh (kiểu Laban)
+        imeAutoFixItem = NSMenuItem(title: "Tự sửa lỗi thông minh (kiểu Laban)", action: #selector(toggleIMEAutoFix), keyEquivalent: "")
+        imeAutoFixItem.target = self
+        imeMenu.addItem(imeAutoFixItem)
+
+        // Gõ tắt (Macros)
+        let macrosMenu = NSMenu()
+        imeMacrosToggleItem = NSMenuItem(title: "Bật gõ tắt (ko → không, dc → được...)", action: #selector(toggleIMEMacros), keyEquivalent: "")
+        imeMacrosToggleItem.target = self
+        macrosMenu.addItem(imeMacrosToggleItem)
+
+        let editMacrosItem = NSMenuItem(title: "Mở file cấu hình gõ tắt...", action: #selector(openMacrosFile), keyEquivalent: "")
+        editMacrosItem.target = self
+        macrosMenu.addItem(editMacrosItem)
+
+        let reloadMacrosItem = NSMenuItem(title: "Tải lại danh sách gõ tắt", action: #selector(reloadMacrosFile), keyEquivalent: "")
+        reloadMacrosItem.target = self
+        macrosMenu.addItem(reloadMacrosItem)
+
+        let macrosParent = NSMenuItem(title: "Gõ tắt", action: nil, keyEquivalent: "")
+        macrosParent.submenu = macrosMenu
+        imeMenu.addItem(macrosParent)
+
+        imeParentItem = NSMenuItem(title: "Bộ gõ Tiếng Việt", action: nil, keyEquivalent: "")
+        imeParentItem.submenu = imeMenu
+        menu.addItem(imeParentItem)
+
+        // Clipboard History submenu
+        clipboardMenu = NSMenu()
+        let clipboardParent = NSMenuItem(title: "Lịch sử Clipboard", action: nil, keyEquivalent: "")
+        clipboardParent.submenu = clipboardMenu
+        menu.addItem(clipboardParent)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -568,6 +665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateUI() {
+        ClipboardHistoryManager.shared.poll()
         let m = collector.collect()
         lastMetrics = m
         refreshStatusBarImage(with: m)
@@ -787,16 +885,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateIMEMenuItems() {
-        let running = VietnameseIMEManager.shared.isRunning
-        let isVN = VietnameseIMEManager.shared.isVietnameseMode
-        imeMenuItem.title = running
-            ? "Bộ gõ Tiếng Việt (GODA-Telex): Đang BẬT"
-            : "Bộ gõ Tiếng Việt (GODA-Telex): Đang TẮT"
-        imeMenuItem.state = running ? .on : .off
-        imeSwitchModeItem.isHidden = !running
-        imeSwitchModeItem.title = isVN
-            ? "   Chế độ gõ: Tiếng Việt (V)  •  ⌥Z để đổi"
-            : "   Chế độ gõ: Tiếng Anh (E)  •  ⌥Z để đổi"
+        let ime = VietnameseIMEManager.shared
+        let running = ime.isRunning
+        let isVN = ime.isVietnameseMode
+
+        imeParentItem.title = running
+            ? "Bộ gõ Tiếng Việt (\(ime.inputMethod.title) • \(isVN ? "V" : "E"))"
+            : "Bộ gõ Tiếng Việt (Đang TẮT)"
+        imeEnableItem.title = running ? "Đang BẬT bộ gõ (Bấm để tắt)" : "Bật bộ gõ Tiếng Việt"
+        imeEnableItem.state = running ? .on : .off
+
+        imeSwitchModeItem.isEnabled = running
+        imeSwitchModeItem.state = (running && isVN) ? .on : .off
+        imeSwitchModeItem.title = isVN ? "Tiếng Việt  (⌥Z)" : "Tiếng Anh  (⌥Z)"
+
+        // Dynamic per-app exclusion item
+        if let app = NSWorkspace.shared.frontmostApplication,
+           let bid = app.bundleIdentifier,
+           bid != Bundle.main.bundleIdentifier {
+            let name = app.localizedName ?? bid
+            let isExcluded = ime.excludedBundleIDs.contains(bid)
+            imeExcludeFrontAppItem.isEnabled = running
+            imeExcludeFrontAppItem.title = isExcluded ? "Bật lại bộ gõ cho \(name)" : "Tắt bộ gõ cho \(name)"
+            imeExcludeFrontAppItem.state = isExcluded ? .on : .off
+        } else {
+            imeExcludeFrontAppItem.isEnabled = false
+            imeExcludeFrontAppItem.title = "Tắt bộ gõ cho ứng dụng hiện tại"
+            imeExcludeFrontAppItem.state = .off
+        }
+
+        for (m, item) in imeMethodItems {
+            item.state = (m == ime.inputMethod) ? .on : .off
+        }
+        for (t, item) in imeToneItems {
+            item.state = (t == ime.toneStyle) ? .on : .off
+        }
+        imeAutoFixItem.state = ime.smartAutoFix ? .on : .off
+        imeMacrosToggleItem.state = ime.macrosEnabled ? .on : .off
     }
 
     @objc private func toggleIMEEnabled() {
@@ -812,7 +937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let alert = NSAlert()
                 alert.alertStyle = .informational
                 alert.messageText = "Cần cấp quyền Trợ năng (Accessibility)"
-                alert.informativeText = "Để bật bộ gõ Tiếng Việt GODA-Telex, hãy vào Cài đặt hệ thống -> Quyền riêng tư & Bảo mật -> Trợ năng (Accessibility) và bật công tắc cho GODA.mac, sau đó bấm bật lại trong menu."
+                alert.informativeText = "Để bật bộ gõ Tiếng Việt GODA.mac, hãy vào Cài đặt hệ thống -> Quyền riêng tư & Bảo mật -> Trợ năng (Accessibility) và bật công tắc cho GODA.mac, sau đó bấm bật lại trong menu."
                 alert.addButton(withTitle: "Mở Cài đặt Trợ năng")
                 alert.addButton(withTitle: "Đóng")
                 if alert.runModal() == .alertFirstButtonReturn,
@@ -829,6 +954,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func switchIMEMode() {
         _ = VietnameseIMEManager.shared.toggleVietnameseMode()
+    }
+
+    @objc private func toggleExcludeFrontmostApp() {
+        guard let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+              bid != Bundle.main.bundleIdentifier else { return }
+        let ime = VietnameseIMEManager.shared
+        if ime.excludedBundleIDs.contains(bid) {
+            ime.excludedBundleIDs.remove(bid)
+        } else {
+            ime.excludedBundleIDs.insert(bid)
+        }
+        UserDefaults.standard.set(Array(ime.excludedBundleIDs), forKey: imeExcludedAppsKey)
+        updateIMEMenuItems()
+    }
+
+    @objc private func selectIMEMethod(_ sender: NSMenuItem) {
+        if let m = InputMethodType(rawValue: sender.tag) {
+            VietnameseIMEManager.shared.inputMethod = m
+            UserDefaults.standard.set(m.rawValue, forKey: imeMethodKey)
+            updateIMEMenuItems()
+        }
+    }
+
+    @objc private func selectIMEToneStyle(_ sender: NSMenuItem) {
+        if let t = TonePlacementStyle(rawValue: sender.tag) {
+            VietnameseIMEManager.shared.toneStyle = t
+            UserDefaults.standard.set(t.rawValue, forKey: imeToneKey)
+            updateIMEMenuItems()
+        }
+    }
+
+    @objc private func toggleIMEAutoFix() {
+        let next = !VietnameseIMEManager.shared.smartAutoFix
+        VietnameseIMEManager.shared.smartAutoFix = next
+        UserDefaults.standard.set(next, forKey: imeAutoFixKey)
+        updateIMEMenuItems()
+    }
+
+    @objc private func toggleIMEMacros() {
+        let next = !VietnameseIMEManager.shared.macrosEnabled
+        VietnameseIMEManager.shared.macrosEnabled = next
+        UserDefaults.standard.set(next, forKey: imeMacrosKey)
+        updateIMEMenuItems()
+    }
+
+    @objc private func openMacrosFile() {
+        let ime = VietnameseIMEManager.shared
+        ime.loadMacrosFromDisk()
+        NSWorkspace.shared.open(ime.macrosFileURL)
+    }
+
+    @objc private func reloadMacrosFile() {
+        VietnameseIMEManager.shared.loadMacrosFromDisk()
+        NSSound(named: "Pop")?.play()
+    }
+
+    private func rebuildClipboardMenu() {
+        ClipboardHistoryManager.shared.poll()
+        clipboardMenu.removeAllItems()
+        let items = ClipboardHistoryManager.shared.items
+        if items.isEmpty {
+            let empty = NSMenuItem(title: "(Chưa có lịch sử copy)", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            clipboardMenu.addItem(empty)
+            return
+        }
+        for (idx, text) in items.enumerated() {
+            let singleLine = text
+                .replacingOccurrences(of: "\n", with: " ↵ ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = singleLine.count > 48 ? String(singleLine.prefix(48)) + "…" : singleLine
+            let item = NSMenuItem(title: "\(idx + 1). \(preview)", action: #selector(selectClipboardItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = idx
+            clipboardMenu.addItem(item)
+        }
+        clipboardMenu.addItem(NSMenuItem.separator())
+        let clearItem = NSMenuItem(title: "Xóa lịch sử Clipboard", action: #selector(clearClipboardHistory), keyEquivalent: "")
+        clearItem.target = self
+        clipboardMenu.addItem(clearItem)
+    }
+
+    @objc private func selectClipboardItem(_ sender: NSMenuItem) {
+        ClipboardHistoryManager.shared.copyBack(index: sender.tag)
+    }
+
+    @objc private func clearClipboardHistory() {
+        ClipboardHistoryManager.shared.clear()
     }
 
     private func updateKeepAwakeMenuItem() {
