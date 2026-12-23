@@ -14,8 +14,8 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 echo "Building $APP_NAME..."
 swiftc -O -parse-as-library \
-  -framework AppKit -framework Foundation \
-  "$SCRIPT_DIR/Sources/GODAStats.swift" \
+  -framework AppKit -framework Carbon -framework Foundation \
+  "$SCRIPT_DIR"/Sources/*.swift \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
@@ -36,9 +36,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

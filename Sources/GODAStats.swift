@@ -1,6 +1,110 @@
 import AppKit
+import Carbon.HIToolbox
 import Darwin
 import Foundation
+
+enum HotkeyPreset: Int, CaseIterable {
+    case shiftCmd9 = 1
+    case shiftCmd2 = 2
+    case optCmdS = 3
+    case ctrlShift4 = 4
+    case disabled = 0
+
+    var title: String {
+        switch self {
+        case .shiftCmd9: return "⇧⌘9 (Mặc định)"
+        case .shiftCmd2: return "⇧⌘2"
+        case .optCmdS: return "⌥⌘S"
+        case .ctrlShift4: return "⌃⇧4"
+        case .disabled: return "Tắt phím tắt"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .shiftCmd9: return "⇧⌘9"
+        case .shiftCmd2: return "⇧⌘2"
+        case .optCmdS: return "⌥⌘S"
+        case .ctrlShift4: return "⌃⇧4"
+        case .disabled: return ""
+        }
+    }
+
+    var keyCode: UInt32 {
+        switch self {
+        case .shiftCmd9: return UInt32(kVK_ANSI_9)
+        case .shiftCmd2: return UInt32(kVK_ANSI_2)
+        case .optCmdS: return UInt32(kVK_ANSI_S)
+        case .ctrlShift4: return UInt32(kVK_ANSI_4)
+        case .disabled: return 0
+        }
+    }
+
+    var carbonModifiers: UInt32 {
+        switch self {
+        case .shiftCmd9: return UInt32(cmdKey | shiftKey)
+        case .shiftCmd2: return UInt32(cmdKey | shiftKey)
+        case .optCmdS: return UInt32(cmdKey | optionKey)
+        case .ctrlShift4: return UInt32(controlKey | shiftKey)
+        case .disabled: return 0
+        }
+    }
+}
+
+@MainActor
+final class GlobalHotkeyManager {
+    static let shared = GlobalHotkeyManager()
+    private var hotKeyRef: EventHotKeyRef?
+    private var eventHandlerRef: EventHandlerRef?
+    private var handler: (() -> Void)?
+
+    func register(preset: HotkeyPreset, action: @escaping () -> Void) {
+        unregister()
+        guard preset != .disabled else { return }
+        handler = action
+
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, _, _ -> OSStatus in
+                Task { @MainActor in
+                    GlobalHotkeyManager.shared.handler?()
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            nil,
+            &eventHandlerRef
+        )
+        guard status == noErr else { return }
+
+        let hotKeyID = EventHotKeyID(signature: OSType(0x474F4441), id: 1) // 'GODA'
+        RegisterEventHotKey(
+            preset.keyCode,
+            preset.carbonModifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+    }
+
+    func unregister() {
+        if let hk = hotKeyRef {
+            UnregisterEventHotKey(hk)
+            hotKeyRef = nil
+        }
+        if let eh = eventHandlerRef {
+            RemoveEventHandler(eh)
+            eventHandlerRef = nil
+        }
+    }
+}
 
 struct SystemMetrics {
     let cpuTotal: Int
@@ -166,7 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA-stats"
-    private let appVersion = "1.0.0"
+    private let appVersion = "1.1.0"
     private let repoURLString = "https://github.com/phannhatgoda/GODA-stats"
     private let launchAgentLabel = "com.goda.stats"
 
@@ -174,6 +278,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let showSSDKey = "ShowSSD"
     private let showRAMKey = "ShowRAM"
     private let showCPUKey = "ShowCPU"
+    private let hotkeyKey = "ScreenshotHotkeyPreset"
+
+    private var captureMenuItem: NSMenuItem!
+    private var hotkeyItems: [HotkeyPreset: NSMenuItem] = [:]
 
     private let ssdItem = NSMenuItem(title: "SSD: ...", action: nil, keyEquivalent: "")
     private let ramItem = NSMenuItem(title: "RAM: ...", action: nil, keyEquivalent: "")
@@ -226,9 +334,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var hotkeyPreset: HotkeyPreset {
+        get {
+            if UserDefaults.standard.object(forKey: hotkeyKey) == nil {
+                return .shiftCmd9
+            }
+            return HotkeyPreset(rawValue: UserDefaults.standard.integer(forKey: hotkeyKey)) ?? .shiftCmd9
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: hotkeyKey)
+            applyHotkey()
+            updateHotkeyCheckmarks()
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setupMenu()
+        applyHotkey()
         _ = collector.collect() // prime CPU delta
         updateUI()
         scheduleTimer()
@@ -236,6 +359,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupMenu() {
         let menu = NSMenu()
+
+        // Quick screenshot action at top
+        captureMenuItem = NSMenuItem(title: "Chụp màn hình", action: #selector(triggerScreenshotFromMenu), keyEquivalent: "")
+        captureMenuItem.target = self
+        menu.addItem(captureMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
 
         for item in [ssdItem, ramItem, ramDetailItem, swapItem, cpuItem] {
             item.isEnabled = false
@@ -280,6 +410,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         intervalParent.submenu = intervalMenu
         menu.addItem(intervalParent)
         updateIntervalCheckmarks()
+
+        // Screenshot hotkey submenu
+        let hotkeyMenu = NSMenu()
+        for preset in HotkeyPreset.allCases {
+            let item = NSMenuItem(title: preset.title, action: #selector(selectHotkey(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = preset.rawValue
+            hotkeyMenu.addItem(item)
+            hotkeyItems[preset] = item
+        }
+        let hotkeyParent = NSMenuItem(title: "Phím tắt chụp màn hình", action: nil, keyEquivalent: "")
+        hotkeyParent.submenu = hotkeyMenu
+        menu.addItem(hotkeyParent)
+        updateHotkeyCheckmarks()
 
         // Launch at login toggle
         launchAtLoginItem = NSMenuItem(
@@ -504,17 +648,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }
 
+    private func applyHotkey() {
+        let preset = hotkeyPreset
+        let suffix = preset.shortLabel.isEmpty ? "" : "  (\(preset.shortLabel))"
+        captureMenuItem?.title = "Chụp màn hình\(suffix)"
+        GlobalHotkeyManager.shared.register(preset: preset) {
+            ScreenshotManager.shared.startCapture()
+        }
+    }
+
+    private func updateHotkeyCheckmarks() {
+        let current = hotkeyPreset
+        for (preset, item) in hotkeyItems {
+            item.state = (preset == current) ? .on : .off
+        }
+    }
+
+    @objc private func selectHotkey(_ sender: NSMenuItem) {
+        if let preset = HotkeyPreset(rawValue: sender.tag) {
+            hotkeyPreset = preset
+        }
+    }
+
+    @objc private func triggerScreenshotFromMenu() {
+        // Brief delay so the dropdown menu closes cleanly before capturing
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            ScreenshotManager.shared.startCapture()
+        }
+    }
+
     @objc private func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "\(appName) v\(appVersion)"
         alert.informativeText = """
-        Ứng dụng macOS native siêu nhẹ hiển thị nhanh SSD, RAM và CPU trên thanh Menu Bar.
+        Ứng dụng macOS native siêu nhẹ hiển thị nhanh SSD, RAM, CPU trên thanh Menu Bar và tích hợp chụp màn hình + vẽ ghi chú nhanh kiểu Lightshot.
 
-        • RAM tính theo chuẩn Activity Monitor (App + Wired + Nén), kèm trạng thái áp lực RAM.
+        • RAM tính theo chuẩn Activity Monitor (App + Wired + Nén), kèm áp lực RAM.
         • Tùy chọn hiển thị 1, 2 hoặc cả 3 chỉ số trên thanh Menu Bar.
-        • Không chạy nền nặng, không vẽ biểu đồ GPU liên tục.
+        • Chụp màn hình & vẽ ghi chú (bút, mũi tên, khung, dạ quang, chữ) — ⌘C/Enter để copy, ⌘S để lưu, Esc để đóng.
 
         Tác giả: Phan Nhat (GODA)
         GitHub: \(repoURLString)
