@@ -26,7 +26,14 @@ Bộ tiện ích **4-trong-1** cho macOS viết hoàn toàn bằng Swift native,
    - **Tự động sửa lỗi thông minh (kiểu Laban):** tự động nâng `ưo → ươ` (`dduwjoc → được`, `nguwfoi → người`), tự khôi phục từ tiếng Anh khi gõ nhầm dấu (`lâban → laban`, `gôgle → google`, `sẻver → server`), sửa mượt `choxo → chỗ`, `tooi → tôi`, xóa `Backspace` không kẹt chữ.
    - Tự động khôi phục kết nối nếu macOS tạm ngắt event tap. Đổi nhanh **`V ↔ E`** bằng **`⌥Z`** hoặc chạm 2 ngón vào ký hiệu `V`/`E`.
 
-## Cài đặt nhanh (1 lệnh)
+## Cài đặt nhanh
+
+### Cách 1: Tải sẵn file cài đặt (không cần Xcode / Terminal)
+1. Tải file **`GODA.mac.zip`** mới nhất tại: [GitHub Releases](https://github.com/phannhatgoda/GODA.mac/releases/latest)
+2. Giải nén và kéo **`GODA.mac.app`** vào thư mục **Applications** rồi mở.
+3. Khi có bản mới, app sẽ tự báo cập nhật (hoặc bấm **Kiểm tra cập nhật...** trong menu) để tải và cập nhật chỉ với 1 bấm!
+
+### Cách 2: Tự biên dịch từ mã nguồn (1 lệnh)
 
 ```bash
 git clone https://github.com/phannhatgoda/GODA.mac.git
@@ -36,9 +43,10 @@ chmod +x build.sh
 open /Applications/GODA.mac.app
 ```
 
-> Nếu chỉ muốn build ra thư mục `./build`:
+> Phát hành phiên bản mới lên GitHub Releases (dành cho tác giả):
 > ```bash
-> ./build.sh --local
+> chmod +x release.sh
+> ./release.sh 2.5.0 "Mô tả những điểm mới"
 > ```
 
 ## Gỡ cài đặt

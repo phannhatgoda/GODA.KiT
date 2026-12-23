@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.mac"
-    private let appVersion = "2.3.0"
+    private let appVersion = "2.4.0"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
     private let launchAgentLabel = "com.goda.mac"
 
@@ -423,6 +423,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = collector.collect() // prime CPU delta
         updateUI()
         scheduleTimer()
+
+        // Silent 24h check for newer GitHub releases
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            UpdateManager.shared.checkSilentlyIfDue()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -637,6 +642,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let amItem = NSMenuItem(title: "Mở Activity Monitor", action: #selector(openActivityMonitor), keyEquivalent: "")
         amItem.target = self
         menu.addItem(amItem)
+
+        let updateItem = NSMenuItem(title: "Kiểm tra cập nhật...", action: #selector(checkForUpdatesManually), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
 
         let aboutItem = NSMenuItem(title: "Giới thiệu \(appName)", action: #selector(showAbout), keyEquivalent: "")
         aboutItem.target = self
@@ -1161,6 +1170,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+    }
+
+    @objc private func checkForUpdatesManually() {
+        UpdateManager.shared.checkForUpdates(userInitiated: true)
     }
 
     private func applyHotkey() {

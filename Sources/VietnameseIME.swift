@@ -65,6 +65,7 @@ final class TelexEngine {
     private var lastRendered: String = ""
     private var rawHistory: [Character] = []
     private var restoredAsForeign = false
+    private var autoUpgradedUO = false
 
     var currentOutput: String { lastRendered }
 
@@ -73,6 +74,7 @@ final class TelexEngine {
         rawHistory.removeAll(keepingCapacity: true)
         lastRendered = ""
         restoredAsForeign = false
+        autoUpgradedUO = false
     }
 
     /// Handles Backspace cleanly without locking out Vietnamese composition
@@ -86,23 +88,135 @@ final class TelexEngine {
         return true
     }
 
-    /// Called when Space/Punctuation finishes a word: applies macros (gõ tắt) if enabled.
+    /// Called when Space/Punctuation finishes a word:
+    /// 1) Applies macros (gõ tắt) if enabled.
+    /// 2) Applies Laban-style smart typo & transposition autocorrect if enabled.
     func processWordCommit() -> (backspaces: Int, text: String)? {
         guard !lastRendered.isEmpty else { return nil }
+        let original = lastRendered
+        let wasForeign = restoredAsForeign
         defer { reset() }
 
-        guard macrosEnabled, !restoredAsForeign else { return nil }
-        let key = lastRendered.lowercased()
-        if let expansion = macros[key] {
-            let finalExp: String
-            if let first = lastRendered.first, String(first) != String(first).lowercased() {
-                finalExp = expansion.prefix(1).uppercased() + expansion.dropFirst()
-            } else {
-                finalExp = expansion
+        // 1. User macros (gõ tắt)
+        if macrosEnabled && !wasForeign {
+            let key = original.lowercased()
+            if let expansion = macros[key] {
+                return (original.count, matchCapitalization(from: original, to: expansion))
             }
-            return (lastRendered.count, finalExp)
         }
+
+        // 2. Laban-style smart typo & transposition autocorrect
+        if smartAutoFix {
+            if let fixed = labanAutocorrect(word: original), fixed != original {
+                return (original.count, matchCapitalization(from: original, to: fixed))
+            }
+        }
+
         return nil
+    }
+
+    private func matchCapitalization(from source: String, to target: String) -> String {
+        guard let first = source.first else { return target }
+        if source.count > 1 && source == source.uppercased() && source != source.lowercased() {
+            return target.uppercased()
+        }
+        if String(first) != String(first).lowercased() {
+            return target.prefix(1).uppercased() + target.dropFirst()
+        }
+        return target
+    }
+
+    /// Instant (<0.1ms) Laban-style Vietnamese autocorrect for fast-typing transpositions & common typos
+    private func labanAutocorrect(word: String) -> String? {
+        let lower = word.lowercased()
+
+        // 1. Direct high-frequency fast-typing typo map
+        let quickFixes: [String: String] = [
+            "đnag": "đang",
+            "dnag": "đang",
+            "đnah": "đánh",
+            "kôhng": "không",
+            "khôg": "không",
+            "nhưg": "nhưng",
+            "nhữg": "những",
+            "chúg": "chúng",
+            "cũg": "cũng",
+            "đúg": "đúng",
+            "ngưoi": "người",
+            "ngừoi": "người",
+            "ngưòi": "người",
+            "đưoc": "được",
+            "đựoc": "được",
+            "đưọc": "được",
+            "trưoc": "trước",
+            "trưóc": "trước",
+            "trứoc": "trước",
+            "nưoc": "nước",
+            "nưóc": "nước",
+            "nứoc": "nước",
+            "bưoc": "bước",
+            "bưóc": "bước",
+            "bứoc": "bước",
+            "thưong": "thương",
+            "thưòng": "thường",
+            "thừong": "thường",
+            "trưòng": "trường",
+            "trừong": "trường",
+            "đưòng": "đường",
+            "đừong": "đường",
+            "phưong": "phương",
+            "chưong": "chương",
+            "tưỏng": "tưởng",
+            "hưóng": "hướng",
+            "lưọng": "lượng",
+            "mưòi": "mười",
+            "cưòi": "cười",
+            "tiếg": "tiếng",
+            "viêtk": "việt",
+            "gới": "giới"
+        ]
+        if let hit = quickFixes[lower] {
+            return hit
+        }
+
+        // 2. General coda transposition fix:
+        //    gn -> ng (khôgn -> không, nhưgn -> nhưng, cũgn -> cũng, đagn -> đang, đườgn -> đường)
+        //    hn -> nh (mìhn -> mình, tìhn -> tình, chíhn -> chính, thàhn -> thành)
+        //    hc -> ch (cáhc -> cách, thíhc -> thích, sáhc -> sách)
+        var candidate = lower
+        if candidate.count >= 3 {
+            if candidate.hasSuffix("gn") {
+                candidate = String(candidate.dropLast(2)) + "ng"
+            } else if candidate.hasSuffix("hn") {
+                candidate = String(candidate.dropLast(2)) + "nh"
+            } else if candidate.hasSuffix("hc") {
+                candidate = String(candidate.dropLast(2)) + "ch"
+            }
+        }
+
+        // 3. General ư + o (with any tone on o or ư) -> ươ with tone on ơ
+        let uoReplacements: [(String, String)] = [
+            ("ưo", "ươ"), ("ưó", "ướ"), ("ưò", "ườ"), ("ưỏ", "ưở"), ("ưõ", "ưỡ"), ("ưọ", "ượ"),
+            ("ứo", "ướ"), ("ừo", "ườ"), ("ửo", "ưở"), ("ữo", "ưỡ"), ("ựo", "ượ")
+        ]
+        for (bad, good) in uoReplacements {
+            if candidate.contains(bad) {
+                candidate = candidate.replacingOccurrences(of: bad, with: good)
+                break
+            }
+        }
+
+        // 4. Double trailing identical consonant on a Vietnamese-marked word (e.g. "được" -> "đượcc", "khôngg" -> "không")
+        let chars = Array(candidate)
+        if chars.count >= 3 && hasVietnameseMark() {
+            let last = chars[chars.count - 1]
+            let prev = chars[chars.count - 2]
+            if last == prev && !isVowel(last) && isValidCodaChar(last) {
+                candidate = String(chars.dropLast())
+            }
+        }
+
+        return (candidate != lower) ? candidate : nil
     }
 
     /// Processes an ASCII letter or VNI digit.
@@ -180,6 +294,7 @@ final class TelexEngine {
                 let prevIdx = slots.count - 2
                 if slots[prevIdx].base == "u" && slots[prevIdx].mod == .horn && slots[prevIdx + 1].mod == .none {
                     slots[prevIdx + 1].mod = .horn
+                    autoUpgradedUO = true
                 }
             }
 
@@ -364,6 +479,11 @@ final class TelexEngine {
             for i in stride(from: slots.count - 2, through: 0, by: -1) {
                 if slots[i].base == "u" && slots[i + 1].base == "o" {
                     if slots[i].mod == .horn && slots[i + 1].mod == .horn {
+                        if autoUpgradedUO {
+                            // User typed habitual "uwow" -> absorb the redundant 'w' and keep "ươ"
+                            autoUpgradedUO = false
+                            return true
+                        }
                         slots[i].mod = .none
                         slots[i + 1].mod = .none
                         return false
@@ -403,6 +523,11 @@ final class TelexEngine {
             for i in stride(from: slots.count - 2, through: 0, by: -1) {
                 if slots[i].base == "u" && slots[i + 1].base == "o" {
                     if slots[i].mod == .horn && slots[i + 1].mod == .horn {
+                        if autoUpgradedUO {
+                            // User typed habitual "uwow" -> absorb the redundant 'w' and keep "ươ"
+                            autoUpgradedUO = false
+                            return true
+                        }
                         slots[i].mod = .none
                         slots[i + 1].mod = .none
                         return false
