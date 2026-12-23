@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="GODA.mac"
+APP_NAME="GODA.KiT"
 INSTALL_DIR="/Applications"
 
 if [[ "${1:-}" == "--local" ]]; then
@@ -30,21 +30,21 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundleDevelopmentRegion</key>
     <string>vi</string>
     <key>CFBundleExecutable</key>
-    <string>GODA.mac</string>
+    <string>GODA.KiT</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.goda.mac</string>
+    <string>com.goda.kit</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>GODA.mac</string>
+    <string>GODA.KiT</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.4.1</string>
+    <string>1.8.8</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>188</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

@@ -846,7 +846,7 @@ final class AnnotationCanvasView: NSView, NSTextFieldDelegate {
         panel.allowedContentTypes = [.png]
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        panel.nameFieldStringValue = "GODA-shot_\(formatter.string(from: Date())).png"
+        panel.nameFieldStringValue = "GODA.KiT_\(formatter.string(from: Date())).png"
         panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
 
         NSApp.activate(ignoringOtherApps: true)

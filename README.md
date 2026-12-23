@@ -1,6 +1,6 @@
-# GODA.mac
+# GODA.KiT
 
-Bộ tiện ích **4-trong-1** cho macOS viết hoàn toàn bằng Swift native, siêu nhẹ trên thanh Menu Bar — thay thế cùng lúc **State** + **Lightshot** + **Amphetamine** + **Bộ gõ Tiếng Việt (Telex)**.
+Bộ tiện ích **5-trong-1** cho macOS viết hoàn toàn bằng Swift native, siêu nhẹ trên thanh Menu Bar — gộp gọn **Theo dõi SSD/RAM/CPU**, **Chụp màn hình & ghi chú**, **Giữ máy luôn thức**, **Bộ gõ Tiếng Việt (Telex/VNI)** và **Lịch sử Clipboard**.
 
 ## Tính năng nổi bật
 
@@ -29,32 +29,33 @@ Bộ tiện ích **4-trong-1** cho macOS viết hoàn toàn bằng Swift native,
 ## Cài đặt nhanh
 
 ### Cách 1: Tải sẵn file cài đặt (không cần Xcode / Terminal)
-1. Tải file **`GODA.mac.zip`** mới nhất tại: [GitHub Releases](https://github.com/phannhatgoda/GODA.mac/releases/latest)
-2. Giải nén và kéo **`GODA.mac.app`** vào thư mục **Applications** rồi mở.
+1. Tải file **`GODA.KiT.zip`** mới nhất tại: [GitHub Releases](https://github.com/phannhatgoda/GODA.KiT/releases/latest)
+2. Giải nén và kéo **`GODA.KiT.app`** vào thư mục **Applications** rồi mở.
 3. Khi có bản mới, app sẽ tự báo cập nhật (hoặc bấm **Kiểm tra cập nhật...** trong menu) để tải và cập nhật chỉ với 1 bấm!
 
 ### Cách 2: Tự biên dịch từ mã nguồn (1 lệnh)
 
 ```bash
-git clone https://github.com/phannhatgoda/GODA.mac.git
-cd GODA.mac
+git clone https://github.com/phannhatgoda/GODA.KiT.git
+cd GODA.KiT
 chmod +x build.sh
 ./build.sh
-open /Applications/GODA.mac.app
+open /Applications/GODA.KiT.app
 ```
 
 > Phát hành phiên bản mới lên GitHub Releases (dành cho tác giả):
 > ```bash
 > chmod +x release.sh
-> ./release.sh 2.5.0 "Mô tả những điểm mới"
+> ./release.sh 1.8.9 "Mô tả những điểm mới"
 > ```
 
 ## Gỡ cài đặt
 
 ```bash
-pkill -x GODA.mac 2>/dev/null || true
-rm -rf /Applications/GODA.mac.app ~/Library/LaunchAgents/com.goda.mac.plist
+pkill -x GODA.KiT 2>/dev/null || true
+rm -rf /Applications/GODA.KiT.app ~/Library/LaunchAgents/com.goda.kit.plist
 ```
 
-## Giấy phép
-MIT License © 2026 Phan Nhat (GODA)
+## Tác giả & Giấy phép
+Phan Nhat (GODA.MEDIA) • www.goda.media • 088 8386 629  
+MIT License © 2026

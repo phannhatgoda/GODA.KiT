@@ -20,7 +20,7 @@ final class KeepAwakeManager {
     func enable() {
         guard !isAwake else { return }
         var id: IOPMAssertionID = 0
-        let reason = "GODA.mac Keep Awake" as CFString
+        let reason = "GODA.KiT Keep Awake" as CFString
         let result = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),

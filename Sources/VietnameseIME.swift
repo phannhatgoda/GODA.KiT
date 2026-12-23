@@ -717,7 +717,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
 
     var macrosFileURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/GODA.mac")
+            .appendingPathComponent("Library/Application Support/GODA.KiT")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("macros.txt")
     }
@@ -726,7 +726,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         let url = macrosFileURL
         if !FileManager.default.fileExists(atPath: url.path) {
             let defaultContent = """
-            # Gõ tắt cho GODA.mac (mỗi dòng theo định dạng: từ_viết_tắt = từ_đầy_đủ)
+            # Gõ tắt cho GODA.KiT (mỗi dòng theo định dạng: từ_viết_tắt = từ_đầy_đủ)
             ko = không
             k = không
             dc = được
@@ -848,7 +848,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
             self._isRunning = false
             self.stateLock.unlock()
         }
-        thread.name = "com.goda.mac.ime-tap"
+        thread.name = "com.goda.kit.ime-tap"
         thread.qualityOfService = .userInteractive
         tapThread = thread
         thread.start()

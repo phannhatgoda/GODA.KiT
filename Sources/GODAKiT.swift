@@ -270,10 +270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var lastMetrics: SystemMetrics?
 
-    private let appName = "GODA.mac"
-    private let appVersion = "2.4.1"
-    private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
-    private let launchAgentLabel = "com.goda.mac"
+    private let appName = "GODA.KiT"
+    private let appVersion = "1.8.8"
+    private let repoURLString = "https://github.com/phannhatgoda/GODA.KiT"
+    private let launchAgentLabel = "com.goda.kit"
 
     private let intervalKey = "RefreshIntervalSeconds"
     private let showScreenshotKey = "ShowScreenshotIcon"
@@ -1145,7 +1145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? fm.removeItem(at: launchAgentURL)
             launchAtLoginItem.state = .off
         } else {
-            let execPath = Bundle.main.executablePath ?? "/Applications/GODA.mac.app/Contents/MacOS/GODA.mac"
+            let execPath = Bundle.main.executablePath ?? "/Applications/GODA.KiT.app/Contents/MacOS/GODA.KiT"
             let plist: [String: Any] = [
                 "Label": launchAgentLabel,
                 "ProgramArguments": [execPath],
@@ -1228,7 +1228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 @MainActor
-struct GODAMacApp {
+struct GODAKiTApp {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

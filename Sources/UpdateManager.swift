@@ -5,7 +5,7 @@ import Foundation
 final class UpdateManager {
     static let shared = UpdateManager()
 
-    private let repo = "phannhatgoda/GODA.mac"
+    private let repo = "phannhatgoda/GODA.KiT"
     private let lastCheckKey = "LastUpdateCheckTimestamp"
     private var isChecking = false
 
@@ -22,7 +22,7 @@ final class UpdateManager {
     }
 
     var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.8.8"
     }
 
     /// Silent background check once every 24 hours (0% CPU when not due)
@@ -44,7 +44,7 @@ final class UpdateManager {
         }
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        req.setValue("GODA.mac/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("GODA.KiT/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             Task { @MainActor in
@@ -70,7 +70,7 @@ final class UpdateManager {
                     self.promptUpdate(release: release, remoteVersion: remoteVer)
                 } else if userInitiated {
                     self.showInfo(
-                        title: "GODA.mac đang ở phiên bản mới nhất",
+                        title: "GODA.KiT đang ở phiên bản mới nhất",
                         message: "Bạn đang dùng bản v\(self.currentVersion) (mới nhất trên GitHub)."
                     )
                 }
@@ -94,7 +94,7 @@ final class UpdateManager {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Đã có phiên bản mới: GODA.mac v\(remoteVersion)"
+        alert.messageText = "Đã có phiên bản mới: GODA.KiT v\(remoteVersion)"
         let notes = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let shortNotes = notes.isEmpty ? "Bản cập nhật mới đã sẵn sàng trên GitHub." : String(notes.prefix(400))
         alert.informativeText = "Phiên bản hiện tại: v\(currentVersion)\n\n\(shortNotes)"
@@ -124,8 +124,8 @@ final class UpdateManager {
     private func downloadAndInstall(downloadURLString: String) {
         guard let url = URL(string: downloadURLString) else { return }
 
-        let tempZip = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("GODA.mac-update.zip")
-        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("GODA.mac-update-extract")
+        let tempZip = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("GODA.KiT-update.zip")
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("GODA.KiT-update-extract")
 
         URLSession.shared.downloadTask(with: url) { [weak self] localURL, _, error in
             Task { @MainActor in
@@ -155,15 +155,15 @@ final class UpdateManager {
                     }
 
                     // Locate GODA.mac.app inside extracted folder
-                    let extractedApp = tempDir.appendingPathComponent("GODA.mac.app")
+                    let extractedApp = tempDir.appendingPathComponent("GODA.KiT.app")
                     guard fm.fileExists(atPath: extractedApp.path) else {
-                        self.showInfo(title: "File cập nhật không hợp lệ", message: "Không tìm thấy GODA.mac.app trong gói tải về.")
+                        self.showInfo(title: "File cập nhật không hợp lệ", message: "Không tìm thấy GODA.KiT.app trong gói tải về.")
                         return
                     }
 
                     let targetApp = Bundle.main.bundleURL.path.hasSuffix(".app")
                         ? Bundle.main.bundleURL.path
-                        : "/Applications/GODA.mac.app"
+                        : "/Applications/GODA.KiT.app"
 
                     // Spawn detached updater script to swap app cleanly after current process exits
                     let pid = ProcessInfo.processInfo.processIdentifier
