@@ -1210,22 +1210,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .informational
         alert.messageText = "\(appName) v\(appVersion)"
         alert.informativeText = """
-        Bộ tiện ích macOS native siêu nhẹ 4-trong-1 trên thanh Menu Bar:
-
+        Bộ tiện ích macOS native siêu nhẹ 5-trong-1 trên thanh Menu Bar:
         1. Theo dõi SSD / RAM / CPU (chuẩn Activity Monitor, tùy chọn hiện 1–3 chỉ số).
-        2. Chụp màn hình & vẽ ghi chú nhanh kiểu Lightshot (chạm 2 ngón vào icon bên trái hoặc ⇧⌘9).
-        3. Giữ máy luôn thức kiểu Amphetamine (chạm 2 ngón vào icon bên phải).
-        4. Bộ gõ Tiếng Việt GODA-Telex tích hợp (tự động khôi phục khi macOS timeout, hỗ trợ bỏ dấu tự do, sửa mượt kiểu choxo -> chỗ, xóa Backspace gõ lại không kẹt, đổi V/E nhanh bằng ⌥Z).
+        2. Chụp màn hình & vẽ ghi chú nhanh bằng cách chạm 2 ngón tay hoặc phím tắt.
+        3. Giữ máy luôn thức khi cần.
+        4. Bộ gõ Tiếng Việt tích hợp (tự động khôi phục khi macOS timeout, hỗ trợ tự sửa dấu, chuyển đổi nhanh bằng phím).
 
-        Tác giả: Phan Nhat (GODA)
-        GitHub: \(repoURLString)
+        Tác giả: Phan Nhat (GODA.MEDIA)
+        www.goda.media | 088 8386 629
         Giấy phép: MIT License
         """
         alert.addButton(withTitle: "Đóng")
-        alert.addButton(withTitle: "Mở GitHub")
+        alert.addButton(withTitle: "Mở www.goda.media")
 
         let response = alert.runModal()
-        if response == .alertSecondButtonReturn, let url = URL(string: repoURLString) {
+        if response == .alertSecondButtonReturn, let url = URL(string: "https://www.goda.media") {
             NSWorkspace.shared.open(url)
         }
     }
