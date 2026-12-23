@@ -271,16 +271,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.mac"
-    private let appVersion = "2.0.0"
+    private let appVersion = "2.1.0"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
     private let launchAgentLabel = "com.goda.mac"
 
     private let intervalKey = "RefreshIntervalSeconds"
+    private let showScreenshotKey = "ShowScreenshotIcon"
     private let showAwakeKey = "ShowAwakeIcon"
     private let showSSDKey = "ShowSSD"
     private let showRAMKey = "ShowRAM"
     private let showCPUKey = "ShowCPU"
     private let hotkeyKey = "ScreenshotHotkeyPreset"
+
+    private var screenshotHitRange: ClosedRange<CGFloat>?
 
     private var keepAwakeMenuItem: NSMenuItem!
     private var captureMenuItem: NSMenuItem!
@@ -292,6 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let swapItem = NSMenuItem(title: "   Swap: ...", action: nil, keyEquivalent: "")
     private let cpuItem = NSMenuItem(title: "CPU: ...", action: nil, keyEquivalent: "")
 
+    private var toggleScreenshotIconItem: NSMenuItem!
     private var toggleAwakeIconItem: NSMenuItem!
     private var toggleSSDItem: NSMenuItem!
     private var toggleRAMItem: NSMenuItem!
@@ -309,6 +313,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateIntervalCheckmarks()
             scheduleTimer()
         }
+    }
+
+    private var showScreenshotIcon: Bool {
+        get { UserDefaults.standard.object(forKey: showScreenshotKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: showScreenshotKey) }
     }
 
     private var showAwakeIcon: Bool {
@@ -368,7 +377,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else { return }
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
-            toggleKeepAwake()
+            let localPt = sender.convert(event.locationInWindow, from: nil)
+            if let range = screenshotHitRange, range.contains(localPt.x) {
+                ScreenshotManager.shared.startCapture()
+            } else {
+                toggleKeepAwake()
+            }
         } else {
             statusItem.menu = dropdownMenu
             statusItem.button?.performClick(nil)
@@ -379,15 +393,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenu() {
         let menu = NSMenu()
 
+        // Screenshot quick action at very top
+        captureMenuItem = NSMenuItem(title: "Chụp màn hình", action: #selector(triggerScreenshotFromMenu), keyEquivalent: "")
+        captureMenuItem.target = self
+        menu.addItem(captureMenuItem)
+
         // Keep Awake quick action
         keepAwakeMenuItem = NSMenuItem(title: "Giữ máy luôn thức: TẮT (Chạm 2 ngón)", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwakeMenuItem.target = self
         menu.addItem(keepAwakeMenuItem)
-
-        // Screenshot quick action
-        captureMenuItem = NSMenuItem(title: "Chụp màn hình", action: #selector(triggerScreenshotFromMenu), keyEquivalent: "")
-        captureMenuItem.target = self
-        menu.addItem(captureMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -400,6 +414,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Metric & icon visibility toggles
         let displayMenu = NSMenu()
+        toggleScreenshotIconItem = NSMenuItem(title: "Icon Chụp màn hình", action: #selector(toggleDisplayItem(_:)), keyEquivalent: "")
+        toggleScreenshotIconItem.target = self
+        toggleScreenshotIconItem.tag = 4
+
         toggleAwakeIconItem = NSMenuItem(title: "Icon Giữ máy thức", action: #selector(toggleDisplayItem(_:)), keyEquivalent: "")
         toggleAwakeIconItem.target = self
         toggleAwakeIconItem.tag = 0
@@ -416,6 +434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleCPUItem.target = self
         toggleCPUItem.tag = 3
 
+        displayMenu.addItem(toggleScreenshotIconItem)
         displayMenu.addItem(toggleAwakeIconItem)
         displayMenu.addItem(NSMenuItem.separator())
         displayMenu.addItem(toggleSSDItem)
@@ -535,31 +554,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if showRAM { cols.append(("\(m.ramUsedPct)%", "RAM")) }
         if showCPU { cols.append(("\(m.cpuTotal)%", "CPU")) }
 
-        let drawPill = showAwakeIcon || cols.isEmpty
+        let drawShot = showScreenshotIcon
+        let drawPill = showAwakeIcon || (!drawShot && cols.isEmpty)
         let isAwake = KeepAwakeManager.shared.isAwake
 
         if let button = statusItem.button {
-            button.image = renderStatusImage(cols: cols, showPill: drawPill, isAwake: isAwake)
+            button.image = renderStatusImage(cols: cols, showShot: drawShot, showPill: drawPill, isAwake: isAwake)
             button.imagePosition = .imageOnly
         }
     }
 
-    private func renderStatusImage(cols: [(String, String)], showPill: Bool, isAwake: Bool) -> NSImage {
+    private func renderStatusImage(cols: [(String, String)], showShot: Bool, showPill: Bool, isAwake: Bool) -> NSImage {
         let colWidth: CGFloat = 31
         let spacing: CGFloat = 3
+        let shotWidth: CGFloat = showShot ? 20 : 0
+        let shotGap: CGFloat = (showShot && (showPill || !cols.isEmpty)) ? 4 : 0
         let pillWidth: CGFloat = showPill ? 18 : 0
         let pillGap: CGFloat = (showPill && !cols.isEmpty) ? 4 : 0
         let colsWidth = cols.isEmpty ? 0 : (colWidth * CGFloat(cols.count) + spacing * CGFloat(max(0, cols.count - 1)))
-        let totalWidth = max(18, pillWidth + pillGap + colsWidth)
+        let totalWidth = max(20, shotWidth + shotGap + pillWidth + pillGap + colsWidth)
         let height: CGFloat = 22
+
+        // Record hit-test X range for right-click on Screenshot icon (accounting for standard status button padding)
+        if showShot {
+            screenshotHitRange = 0...(shotWidth + 6)
+        } else {
+            screenshotHitRange = nil
+        }
 
         let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { _ in
             var xOffset: CGFloat = 0
 
-            // Draw Amphetamine-style pill icon (horizontal = OFF, vertical = ON)
+            // 1. Screenshot icon (viewfinder / camera)
+            if showShot {
+                if let sym = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Chụp màn hình") {
+                    let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+                    if let styled = sym.withSymbolConfiguration(cfg) {
+                        let s = styled.size
+                        let ix = xOffset + (shotWidth - s.width) / 2
+                        let iy = (height - s.height) / 2
+                        styled.draw(in: NSRect(x: ix, y: iy, width: s.width, height: s.height))
+                    }
+                }
+                xOffset += shotWidth + shotGap
+            }
+
+            // 2. Amphetamine-style pill icon (horizontal = OFF, vertical = ON)
             if showPill {
                 let d: CGFloat = 14.5
-                let cx = pillWidth / 2
+                let cx = xOffset + pillWidth / 2
                 let cy = height / 2
                 let r = d / 2
                 let circleRect = NSRect(x: cx - r, y: cy - r, width: d, height: d)
@@ -569,23 +612,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSColor.black.setFill()
                 circlePath.fill()
 
-                // Cut crisp gap through center: horizontal when OFF, vertical when ON
                 NSGraphicsContext.current?.compositingOperation = .clear
                 let gapThickness: CGFloat = 2.2
                 let gapRect: NSRect
                 if isAwake {
-                    // Vertical split (ON = Always Awake)
                     gapRect = NSRect(x: cx - gapThickness / 2, y: cy - r - 1, width: gapThickness, height: d + 2)
                 } else {
-                    // Horizontal split (OFF = Normal Sleep)
                     gapRect = NSRect(x: cx - r - 1, y: cy - gapThickness / 2, width: d + 2, height: gapThickness)
                 }
                 NSBezierPath(rect: gapRect).fill()
                 NSGraphicsContext.restoreGraphicsState()
 
-                xOffset = pillWidth + pillGap
+                xOffset += pillWidth + pillGap
             }
 
+            // 3. Stats columns
             if !cols.isEmpty {
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
@@ -636,12 +677,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateDisplayCheckmarks() {
-        let enabledCount = [showAwakeIcon, showSSD, showRAM, showCPU].filter { $0 }.count
+        let enabledCount = [showScreenshotIcon, showAwakeIcon, showSSD, showRAM, showCPU].filter { $0 }.count
+        toggleScreenshotIconItem.state = showScreenshotIcon ? .on : .off
         toggleAwakeIconItem.state = showAwakeIcon ? .on : .off
         toggleSSDItem.state = showSSD ? .on : .off
         toggleRAMItem.state = showRAM ? .on : .off
         toggleCPUItem.state = showCPU ? .on : .off
 
+        toggleScreenshotIconItem.isEnabled = !(showScreenshotIcon && enabledCount == 1)
         toggleAwakeIconItem.isEnabled = !(showAwakeIcon && enabledCount == 1)
         toggleSSDItem.isEnabled = !(showSSD && enabledCount == 1)
         toggleRAMItem.isEnabled = !(showRAM && enabledCount == 1)
@@ -649,8 +692,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleDisplayItem(_ sender: NSMenuItem) {
-        let enabledCount = [showAwakeIcon, showSSD, showRAM, showCPU].filter { $0 }.count
+        let enabledCount = [showScreenshotIcon, showAwakeIcon, showSSD, showRAM, showCPU].filter { $0 }.count
         switch sender.tag {
+        case 4:
+            if showScreenshotIcon && enabledCount == 1 { return }
+            showScreenshotIcon.toggle()
         case 0:
             if showAwakeIcon && enabledCount == 1 { return }
             showAwakeIcon.toggle()

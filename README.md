@@ -10,7 +10,7 @@ Bộ tiện ích **3-trong-1** cho macOS viết hoàn toàn bằng Swift native 
    - Tốc độ cập nhật `2s / 3s / 5s` (mặc định `3s`), tiêu tốn < 0.5% CPU, không vẽ biểu đồ GPU liên tục.
 
 2. **Chụp màn hình & vẽ ghi chú nhanh (kiểu Lightshot):**
-   - Chụp bằng phím tắt toàn cục (mặc định **`⇧⌘9`**, đổi được sang `⇧⌘2`, `⌥⌘S`, `⌃⇧4` hoặc tắt) hoặc bấm **Chụp màn hình** trong menu.
+   - Chụp bằng **chạm 2 ngón tay (chuột phải)** vào icon Chụp màn hình trên thanh Menu Bar, hoặc phím tắt toàn cục (mặc định **`⇧⌘9`**, đổi được sang `⇧⌘2`, `⌥⌘S`, `⌃⇧4` hoặc tắt), hoặc bấm dòng đầu tiên **Chụp màn hình** trong menu.
    - Kéo chọn vùng chụp (hiển thị kích thước `WxH`, 8 điểm chỉnh vùng chọn).
    - Công cụ vẽ trực tiếp: **Bút vẽ (`1`)**, **Đường thẳng (`2`)**, **Mũi tên (`3`)**, **Hình tròn (`4`)**, **Hình chữ nhật (`5`)**, **Dạ quang (`6`)**, **Ghi chú chữ (`7`)**, **Đổi màu (`C`)**, **Hoàn tác (`⌘Z`)**.
    - **`⌘C` / `Enter`** để copy vào clipboard, **`⌘S`** để lưu PNG, **`Esc`** để hủy. Không chiếm RAM/CPU khi không chụp.
