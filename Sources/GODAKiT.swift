@@ -942,8 +942,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 imeEnabled = true
             } else {
                 imeEnabled = false
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                    NSWorkspace.shared.open(url)
+                // Safe native prompt: no CGEventTap is running and no competing NSAlert is shown,
+                // so macOS shows the official permission dialog AND auto-adds GODA.KiT to the list!
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    let key = "AXTrustedCheckOptionPrompt" as CFString
+                    let opts = [key: true] as CFDictionary
+                    _ = AXIsProcessTrustedWithOptions(opts)
                 }
             }
         }
