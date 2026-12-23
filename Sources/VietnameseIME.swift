@@ -344,6 +344,10 @@ final class TelexEngine {
         var seenVowel = false
         var seenConsonantAfterVowel = false
         for s in slots {
+            // f, j, w, z never exist as base letters in Vietnamese syllables (e.g. "word", "work", "file", "json")
+            if s.base == "f" || s.base == "j" || s.base == "w" || s.base == "z" {
+                return true
+            }
             if isVowel(s.base) {
                 if seenConsonantAfterVowel {
                     return true
@@ -557,10 +561,8 @@ final class TelexEngine {
             }
         }
 
-        if slots.isEmpty || !isVowel(slots.last!.base) {
-            slots.append(CharSlot(base: "u", isUpper: isUpper, mod: .horn, tone: .none))
-            return true
-        }
+        // Only convert 'w' to 'ư' when modifying a preceding vowel (a/o/u);
+        // keep leading/standalone 'w' literal so "website", "www", "windows", "word" always type cleanly!
         return false
     }
 
@@ -657,39 +659,60 @@ final class TelexEngine {
     }
 }
 
-// MARK: - CGEventTap Vietnamese IME Manager
+// MARK: - CGEventTap Vietnamese IME Manager (Dedicated Background RunLoop — Zero Freeze Risk)
 
 final class VietnameseIMEManager: @unchecked Sendable {
     static let shared = VietnameseIMEManager()
     static let syntheticTag: Int64 = 0x474F4441 // 'GODA'
 
     private let engine = TelexEngine()
+    private let stateLock = NSLock()
     private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: Thread?
+    private var mouseMonitor: Any?
+    private var appObserver: NSObjectProtocol?
 
-    private(set) var isRunning = false
-    private(set) var isVietnameseMode = true
-    var excludedBundleIDs: Set<String> = []
+    private var _isRunning = false
+    private var _isVietnameseMode = true
+    private var _frontmostBundleID: String = ""
+    private var _excludedBundleIDs: Set<String> = []
+
+    var isRunning: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _isRunning
+    }
+
+    var isVietnameseMode: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _isVietnameseMode
+    }
+
+    var excludedBundleIDs: Set<String> {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _excludedBundleIDs }
+        set { stateLock.lock(); _excludedBundleIDs = newValue; stateLock.unlock() }
+    }
+
     var onModeChanged: ((Bool) -> Void)?
 
     var inputMethod: InputMethodType {
-        get { engine.inputMethod }
-        set { engine.inputMethod = newValue; engine.reset() }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return engine.inputMethod }
+        set { stateLock.lock(); engine.inputMethod = newValue; engine.reset(); stateLock.unlock() }
     }
 
     var toneStyle: TonePlacementStyle {
-        get { engine.toneStyle }
-        set { engine.toneStyle = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return engine.toneStyle }
+        set { stateLock.lock(); engine.toneStyle = newValue; stateLock.unlock() }
     }
 
     var smartAutoFix: Bool {
-        get { engine.smartAutoFix }
-        set { engine.smartAutoFix = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return engine.smartAutoFix }
+        set { stateLock.lock(); engine.smartAutoFix = newValue; stateLock.unlock() }
     }
 
     var macrosEnabled: Bool {
-        get { engine.macrosEnabled }
-        set { engine.macrosEnabled = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return engine.macrosEnabled }
+        set { stateLock.lock(); engine.macrosEnabled = newValue; stateLock.unlock() }
     }
 
     var macrosFileURL: URL {
@@ -730,92 +753,168 @@ final class VietnameseIMEManager: @unchecked Sendable {
             }
         }
         if !loaded.isEmpty {
+            stateLock.lock()
             engine.macros = loaded
+            stateLock.unlock()
         }
     }
 
-    func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
-        let key = "AXTrustedCheckOptionPrompt" as CFString
-        let options = [key: prompt] as CFDictionary
-        return AXIsProcessTrustedWithOptions(options)
+    /// Non-blocking Accessibility check (never spawns a blocking TCC modal over our UI!)
+    func hasAccessibilityPermission() -> Bool {
+        AXIsProcessTrusted()
     }
 
     @discardableResult
-    func start(promptIfNeeded: Bool = true) -> Bool {
+    func start() -> Bool {
         guard !isRunning else { return true }
-        guard hasAccessibilityPermission(prompt: promptIfNeeded) else { return false }
+        guard hasAccessibilityPermission() else { return false }
 
         loadMacrosFromDisk()
 
-        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue)
-        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        // Cache frontmost app passively on Main Thread (never query NSWorkspace inside CGEventTap!)
+        stateLock.lock()
+        _frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        stateLock.unlock()
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(mask),
-            callback: { _, type, event, userInfo -> Unmanaged<CGEvent>? in
-                guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
-                let mgr = Unmanaged<VietnameseIMEManager>.fromOpaque(userInfo).takeUnretainedValue()
-                return mgr.handleEvent(type: type, event: event)
-            },
-            userInfo: refcon
-        ) else {
-            return false
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
+            self?.stateLock.lock()
+            self?._frontmostBundleID = bid
+            self?.engine.reset()
+            self?.stateLock.unlock()
         }
 
-        eventTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        isRunning = true
-        return true
+        // Passive, read-only mouse monitor (NEVER intercepts or blocks mouse clicks!)
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.stateLock.lock()
+            self?.engine.reset()
+            self?.stateLock.unlock()
+        }
+
+        // Start CGEventTap (keyDown ONLY) on a dedicated background thread so UI modals NEVER deadlock macOS!
+        let ready = DispatchSemaphore(value: 0)
+        var startedOK = false
+
+        let thread = Thread { [weak self] in
+            guard let self = self else {
+                ready.signal()
+                return
+            }
+
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, event, userInfo -> Unmanaged<CGEvent>? in
+                    guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
+                    let mgr = Unmanaged<VietnameseIMEManager>.fromOpaque(userInfo).takeUnretainedValue()
+                    return mgr.handleEvent(type: type, event: event)
+                },
+                userInfo: refcon
+            ) else {
+                ready.signal()
+                return
+            }
+
+            let rl = CFRunLoopGetCurrent()
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+
+            self.stateLock.lock()
+            self.eventTap = tap
+            self.tapRunLoop = rl
+            self._isRunning = true
+            self.stateLock.unlock()
+
+            startedOK = true
+            ready.signal()
+
+            CFRunLoopRun()
+
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFRunLoopRemoveSource(rl, source, .commonModes)
+            self.stateLock.lock()
+            self.eventTap = nil
+            self.tapRunLoop = nil
+            self._isRunning = false
+            self.stateLock.unlock()
+        }
+        thread.name = "com.goda.mac.ime-tap"
+        thread.qualityOfService = .userInteractive
+        tapThread = thread
+        thread.start()
+
+        _ = ready.wait(timeout: .now() + 2.0)
+        if !startedOK {
+            cleanupObservers()
+        }
+        return startedOK
     }
 
     func stop() {
-        if let tap = eventTap {
+        cleanupObservers()
+        stateLock.lock()
+        let rl = tapRunLoop
+        let tap = eventTap
+        engine.reset()
+        _isRunning = false
+        stateLock.unlock()
+
+        if let tap = tap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        if let rl = rl {
+            CFRunLoopStop(rl)
         }
-        eventTap = nil
-        runLoopSource = nil
-        isRunning = false
-        engine.reset()
+        tapThread = nil
+    }
+
+    private func cleanupObservers() {
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
+        }
+        if let obs = appObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appObserver = nil
+        }
     }
 
     func toggleVietnameseMode() -> Bool {
-        isVietnameseMode.toggle()
+        stateLock.lock()
+        _isVietnameseMode.toggle()
+        let mode = _isVietnameseMode
         engine.reset()
-        onModeChanged?(isVietnameseMode)
-        return isVietnameseMode
-    }
+        stateLock.unlock()
 
-    private func isFrontmostAppExcluded() -> Bool {
-        guard !excludedBundleIDs.isEmpty,
-              let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
-            return false
+        let cb = onModeChanged
+        DispatchQueue.main.async {
+            cb?(mode)
         }
-        return excludedBundleIDs.contains(bid)
+        return mode
     }
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            stateLock.lock()
+            let tap = eventTap
+            stateLock.unlock()
+            if let tap = tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
         }
 
         if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticTag {
-            return Unmanaged.passUnretained(event)
-        }
-
-        if type == .leftMouseDown || type == .rightMouseDown {
-            engine.reset()
             return Unmanaged.passUnretained(event)
         }
 
@@ -832,27 +931,37 @@ final class VietnameseIMEManager: @unchecked Sendable {
             return nil
         }
 
-        guard isVietnameseMode, !isFrontmostAppExcluded() else {
+        stateLock.lock()
+        let vnMode = _isVietnameseMode
+        let excluded = !_excludedBundleIDs.isEmpty && _excludedBundleIDs.contains(_frontmostBundleID)
+        stateLock.unlock()
+
+        guard vnMode, !excluded else {
             return Unmanaged.passUnretained(event)
         }
 
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
+            stateLock.lock()
             engine.reset()
+            stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
         if keyCode == UInt16(kVK_Delete) {
+            stateLock.lock()
             _ = engine.handleBackspace()
+            stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
-        // Space triggers macro expansion (gõ tắt) before passing space through
         if keyCode == UInt16(kVK_Space) {
-            if let commit = engine.processWordCommit() {
+            stateLock.lock()
+            let commit = engine.processWordCommit()
+            stateLock.unlock()
+            if let commit = commit {
                 sendReplacement(backspaces: commit.backspaces, text: commit.text + " ")
                 return nil
             }
-            engine.reset()
             return Unmanaged.passUnretained(event)
         }
 
@@ -862,7 +971,9 @@ final class VietnameseIMEManager: @unchecked Sendable {
             UInt16(kVK_LeftArrow), UInt16(kVK_RightArrow), UInt16(kVK_UpArrow), UInt16(kVK_DownArrow)
         ]
         if breakers.contains(keyCode) {
+            stateLock.lock()
             engine.reset()
+            stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
@@ -870,12 +981,18 @@ final class VietnameseIMEManager: @unchecked Sendable {
         var chars = [UniChar](repeating: 0, count: 4)
         event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
         guard length == 1, let scalar = UnicodeScalar(chars[0]) else {
+            stateLock.lock()
             engine.reset()
+            stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
         let ch = Character(scalar)
-        guard let result = engine.processLetter(ch) else {
+        stateLock.lock()
+        let result = engine.processLetter(ch)
+        stateLock.unlock()
+
+        guard let result = result else {
             return Unmanaged.passUnretained(event)
         }
 
@@ -894,6 +1011,11 @@ final class VietnameseIMEManager: @unchecked Sendable {
                 down.post(tap: .cgSessionEventTap)
                 up.post(tap: .cgSessionEventTap)
             }
+        }
+
+        // Tiny 1.5ms yield so Chrome/Electron/IDE finishes processing Backspaces before inserting Unicode text
+        if backspaces > 0 && !text.isEmpty {
+            usleep(1500)
         }
 
         if !text.isEmpty {

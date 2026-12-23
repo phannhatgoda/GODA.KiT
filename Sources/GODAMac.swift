@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.mac"
-    private let appVersion = "2.4.0"
+    private let appVersion = "2.4.1"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.mac"
     private let launchAgentLabel = "com.goda.mac"
 
@@ -414,7 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if imeEnabled {
-            if !VietnameseIMEManager.shared.start(promptIfNeeded: false) {
+            if !VietnameseIMEManager.shared.start() {
                 imeEnabled = false
             }
             updateIMEMenuItems()
@@ -938,19 +938,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             VietnameseIMEManager.shared.stop()
             imeEnabled = false
         } else {
-            if VietnameseIMEManager.shared.start(promptIfNeeded: true) {
+            if VietnameseIMEManager.shared.start() {
                 imeEnabled = true
             } else {
                 imeEnabled = false
-                NSApp.activate(ignoringOtherApps: true)
-                let alert = NSAlert()
-                alert.alertStyle = .informational
-                alert.messageText = "Cần cấp quyền Trợ năng (Accessibility)"
-                alert.informativeText = "Để bật bộ gõ Tiếng Việt GODA.mac, hãy vào Cài đặt hệ thống -> Quyền riêng tư & Bảo mật -> Trợ năng (Accessibility) và bật công tắc cho GODA.mac, sau đó bấm bật lại trong menu."
-                alert.addButton(withTitle: "Mở Cài đặt Trợ năng")
-                alert.addButton(withTitle: "Đóng")
-                if alert.runModal() == .alertFirstButtonReturn,
-                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                     NSWorkspace.shared.open(url)
                 }
             }
