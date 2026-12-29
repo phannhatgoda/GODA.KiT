@@ -62,6 +62,7 @@ final class TelexEngine {
     var toneStyle: TonePlacementStyle = .modern
     var smartAutoFix: Bool = true
     var macrosEnabled: Bool = true
+    weak var adaptiveLearner: AdaptiveLearner? = nil
     var macros: [String: String] = [
         "ko": "không",
         "k": "không",
@@ -139,10 +140,23 @@ final class TelexEngine {
         return true
     }
 
+    struct WordCommitResult {
+        let original: String
+        let finalWord: String
+        let replacement: (backspaces: Int, text: String)?
+        let autoCorrectedFrom: String?
+        let wasMacro: Bool
+    }
+
     /// Called when Space/Punctuation finishes a word:
     /// 1) Applies macros (gõ tắt) if enabled.
-    /// 2) Applies Laban-style smart typo & transposition autocorrect if enabled (never on foreign/English words).
+    /// 2) Applies learned personal corrections from AdaptiveLearner (respecting ignored/preferred words).
+    /// 3) Applies Laban-style smart typo & transposition autocorrect if enabled (never on foreign/English words).
     func processWordCommit() -> (backspaces: Int, text: String)? {
+        processWordCommitDetailed()?.replacement
+    }
+
+    func processWordCommitDetailed() -> WordCommitResult? {
         guard !lastRendered.isEmpty else { return nil }
         let original = lastRendered
         let wasForeign = restoredAsForeign
@@ -152,18 +166,49 @@ final class TelexEngine {
         if macrosEnabled {
             let key = original.lowercased()
             if let expansion = macros[key] {
-                return (original.count, matchCapitalization(from: original, to: expansion))
+                let expanded = matchCapitalization(from: original, to: expansion)
+                return WordCommitResult(
+                    original: original,
+                    finalWord: expanded,
+                    replacement: (original.count, expanded),
+                    autoCorrectedFrom: nil,
+                    wasMacro: true
+                )
             }
         }
 
-        // 2. Laban-style smart typo & transposition autocorrect (Vietnamese words only!)
-        if smartAutoFix && !wasForeign {
+        // 2. On-device adaptive learned corrections (works for both Vietnamese & English personal habits)
+        if let learner = adaptiveLearner, let learned = learner.suggestCorrection(for: original), learned != original {
+            return WordCommitResult(
+                original: original,
+                finalWord: learned,
+                replacement: (original.count, learned),
+                autoCorrectedFrom: original,
+                wasMacro: false
+            )
+        }
+
+        // 3. Laban-style smart typo & transposition autocorrect (Vietnamese words only, respecting user ignores/vocab!)
+        if smartAutoFix && !wasForeign && !(adaptiveLearner?.isProtectedWord(original) ?? false) {
             if let fixed = labanAutocorrect(word: original), fixed != original {
-                return (original.count, matchCapitalization(from: original, to: fixed))
+                let matched = matchCapitalization(from: original, to: fixed)
+                return WordCommitResult(
+                    original: original,
+                    finalWord: matched,
+                    replacement: (original.count, matched),
+                    autoCorrectedFrom: original,
+                    wasMacro: false
+                )
             }
         }
 
-        return nil
+        return WordCommitResult(
+            original: original,
+            finalWord: original,
+            replacement: nil,
+            autoCorrectedFrom: nil,
+            wasMacro: false
+        )
     }
 
     private func matchCapitalization(from source: String, to target: String) -> String {
@@ -957,6 +1002,11 @@ final class VietnameseIMEManager: @unchecked Sendable {
         set { stateLock.lock(); engine.macrosEnabled = newValue; stateLock.unlock() }
     }
 
+    var adaptiveLearningEnabled: Bool {
+        get { AdaptiveLearner.shared.isEnabled }
+        set { AdaptiveLearner.shared.isEnabled = newValue }
+    }
+
     var macrosFileURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/GODA.KiT")
@@ -1013,6 +1063,10 @@ final class VietnameseIMEManager: @unchecked Sendable {
 
         loadMacrosFromDisk()
 
+        stateLock.lock()
+        engine.adaptiveLearner = AdaptiveLearner.shared
+        stateLock.unlock()
+
         // Cache frontmost app passively on Main Thread (never query NSWorkspace inside CGEventTap!)
         stateLock.lock()
         _frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
@@ -1028,6 +1082,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
             self?._frontmostBundleID = bid
             self?.engine.reset()
             self?.stateLock.unlock()
+            AdaptiveLearner.shared.resetPendingContext()
         }
 
         // Passive, read-only mouse monitor (NEVER intercepts or blocks mouse clicks!)
@@ -1035,6 +1090,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
             self?.stateLock.lock()
             self?.engine.reset()
             self?.stateLock.unlock()
+            AdaptiveLearner.shared.resetPendingContext()
         }
 
         // Start CGEventTap (keyDown ONLY) on a dedicated background thread so UI modals NEVER deadlock macOS!
@@ -1137,6 +1193,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         let mode = _isVietnameseMode
         engine.reset()
         stateLock.unlock()
+        AdaptiveLearner.shared.resetPendingContext()
 
         let cb = onModeChanged
         DispatchQueue.main.async {
@@ -1186,23 +1243,37 @@ final class VietnameseIMEManager: @unchecked Sendable {
             stateLock.lock()
             engine.reset()
             stateLock.unlock()
+            AdaptiveLearner.shared.resetPendingContext()
             return Unmanaged.passUnretained(event)
         }
 
         if keyCode == UInt16(kVK_Delete) {
             stateLock.lock()
-            _ = engine.handleBackspace()
+            let consumedByActiveBuffer = engine.handleBackspace()
             stateLock.unlock()
+            if !consumedByActiveBuffer {
+                AdaptiveLearner.shared.recordEmptyBufferBackspace()
+            }
             return Unmanaged.passUnretained(event)
         }
 
         if keyCode == UInt16(kVK_Space) {
             stateLock.lock()
-            let commit = engine.processWordCommit()
+            let commitDetail = engine.processWordCommitDetailed()
             stateLock.unlock()
-            if let commit = commit {
-                sendReplacement(backspaces: commit.backspaces, text: commit.text + " ")
-                return nil
+            if let commitDetail = commitDetail {
+                AdaptiveLearner.shared.recordCommittedWord(
+                    original: commitDetail.original,
+                    finalWord: commitDetail.finalWord,
+                    autoCorrectedFrom: commitDetail.autoCorrectedFrom,
+                    wasMacro: commitDetail.wasMacro
+                )
+                if let rep = commitDetail.replacement {
+                    sendReplacement(backspaces: rep.backspaces, text: rep.text + " ")
+                    return nil
+                }
+            } else {
+                AdaptiveLearner.shared.resetPendingContext()
             }
             return Unmanaged.passUnretained(event)
         }
@@ -1216,6 +1287,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
             stateLock.lock()
             engine.reset()
             stateLock.unlock()
+            AdaptiveLearner.shared.resetPendingContext()
             return Unmanaged.passUnretained(event)
         }
 

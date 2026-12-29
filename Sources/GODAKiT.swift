@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.KiT"
-    private let appVersion = "1.8.15"
+    private let appVersion = "1.8.16"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.KiT"
     private let launchAgentLabel = "com.goda.kit"
 
@@ -287,6 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let imeToneKey = "VietnameseIMEToneStyle"
     private let imeAutoFixKey = "VietnameseIMEAutoFix"
     private let imeMacrosKey = "VietnameseIMEMacrosEnabled"
+    private let imeAdaptiveKey = "VietnameseIMEAdaptiveLearningEnabled"
     private let imeExcludedAppsKey = "VietnameseIMEExcludedApps"
 
     private var screenshotXRange: ClosedRange<CGFloat>?
@@ -305,6 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var imeToneItems: [TonePlacementStyle: NSMenuItem] = [:]
     private var imeAutoFixItem: NSMenuItem!
     private var imeMacrosToggleItem: NSMenuItem!
+    private var imeAdaptiveToggleItem: NSMenuItem!
+    private var imeAdaptiveStatsItem: NSMenuItem!
     private var clipboardMenu: NSMenu!
     private var keepAwakeMenuItem: NSMenuItem!
     private var captureMenuItem: NSMenuItem!
@@ -386,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tone = TonePlacementStyle(rawValue: defaults.integer(forKey: imeToneKey)) ?? .modern
         let autoFix = defaults.object(forKey: imeAutoFixKey) as? Bool ?? true
         let macrosOn = defaults.object(forKey: imeMacrosKey) as? Bool ?? true
+        let adaptiveOn = defaults.object(forKey: imeAdaptiveKey) as? Bool ?? true
         let excluded = Set(defaults.stringArray(forKey: imeExcludedAppsKey) ?? [])
 
         let ime = VietnameseIMEManager.shared
@@ -393,6 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ime.toneStyle = tone
         ime.smartAutoFix = autoFix
         ime.macrosEnabled = macrosOn
+        ime.adaptiveLearningEnabled = adaptiveOn
         ime.excludedBundleIDs = excluded
     }
 
@@ -441,6 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         KeepAwakeManager.shared.disable()
         GlobalHotkeyManager.shared.unregister()
         VietnameseIMEManager.shared.stop()
+        AdaptiveLearner.shared.flushNow()
     }
 
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
@@ -557,6 +563,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let macrosParent = NSMenuItem(title: "Gõ tắt", action: nil, keyEquivalent: "")
         macrosParent.submenu = macrosMenu
         imeMenu.addItem(macrosParent)
+
+        // Học thói quen gõ (Adaptive on-device learning)
+        let adaptiveMenu = NSMenu()
+        imeAdaptiveToggleItem = NSMenuItem(title: "Tự học từ cách gõ & sửa sai của bạn", action: #selector(toggleIMEAdaptiveLearning), keyEquivalent: "")
+        imeAdaptiveToggleItem.target = self
+        adaptiveMenu.addItem(imeAdaptiveToggleItem)
+
+        imeAdaptiveStatsItem = NSMenuItem(title: "Đã học: 0 quy tắc • Đã bỏ qua: 0 từ", action: nil, keyEquivalent: "")
+        imeAdaptiveStatsItem.isEnabled = false
+        adaptiveMenu.addItem(imeAdaptiveStatsItem)
+
+        adaptiveMenu.addItem(NSMenuItem.separator())
+
+        let openLearnedItem = NSMenuItem(title: "Mở file dữ liệu học (learned.json)...", action: #selector(openAdaptiveDataFile), keyEquivalent: "")
+        openLearnedItem.target = self
+        adaptiveMenu.addItem(openLearnedItem)
+
+        let reloadLearnedItem = NSMenuItem(title: "Tải lại dữ liệu học", action: #selector(reloadAdaptiveDataFile), keyEquivalent: "")
+        reloadLearnedItem.target = self
+        adaptiveMenu.addItem(reloadLearnedItem)
+
+        let clearLearnedItem = NSMenuItem(title: "Xóa toàn bộ dữ liệu đã học...", action: #selector(clearAdaptiveData), keyEquivalent: "")
+        clearLearnedItem.target = self
+        adaptiveMenu.addItem(clearLearnedItem)
+
+        let adaptiveParent = NSMenuItem(title: "Học thói quen gõ", action: nil, keyEquivalent: "")
+        adaptiveParent.submenu = adaptiveMenu
+        imeMenu.addItem(adaptiveParent)
 
         imeParentItem = NSMenuItem(title: "Bộ gõ Tiếng Việt", action: nil, keyEquivalent: "")
         imeParentItem.submenu = imeMenu
@@ -955,6 +989,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         imeAutoFixItem.state = ime.smartAutoFix ? .on : .off
         imeMacrosToggleItem.state = ime.macrosEnabled ? .on : .off
+        imeAdaptiveToggleItem.state = ime.adaptiveLearningEnabled ? .on : .off
+        let stats = AdaptiveLearner.shared.statsSummary()
+        imeAdaptiveStatsItem.title = "Đã học: \(stats.learned) quy tắc • Bỏ qua: \(stats.ignored) • Từ quen: \(stats.vocab)"
     }
 
     private func requestAccessibilityPermissionAndAutoStart() {
@@ -1094,6 +1131,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func reloadMacrosFile() {
         VietnameseIMEManager.shared.loadMacrosFromDisk()
         NSSound(named: "Pop")?.play()
+    }
+
+    @objc private func toggleIMEAdaptiveLearning() {
+        let next = !VietnameseIMEManager.shared.adaptiveLearningEnabled
+        VietnameseIMEManager.shared.adaptiveLearningEnabled = next
+        UserDefaults.standard.set(next, forKey: imeAdaptiveKey)
+        updateIMEMenuItems()
+    }
+
+    @objc private func openAdaptiveDataFile() {
+        AdaptiveLearner.shared.flushNow()
+        NSWorkspace.shared.open(AdaptiveLearner.shared.dataFileURL)
+    }
+
+    @objc private func reloadAdaptiveDataFile() {
+        AdaptiveLearner.shared.reload()
+        updateIMEMenuItems()
+        NSSound(named: "Pop")?.play()
+    }
+
+    @objc private func clearAdaptiveData() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Xóa toàn bộ dữ liệu đã học?"
+        alert.informativeText = "Các quy tắc tự sửa, danh sách từ bỏ qua và từ quen đã học từ thói quen gõ của bạn sẽ được đặt lại từ đầu."
+        alert.addButton(withTitle: "Xóa dữ liệu")
+        alert.addButton(withTitle: "Hủy")
+        if alert.runModal() == .alertFirstButtonReturn {
+            AdaptiveLearner.shared.clearAll()
+            updateIMEMenuItems()
+        }
     }
 
     private func rebuildClipboardMenu() {

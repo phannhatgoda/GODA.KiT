@@ -22,7 +22,7 @@ final class UpdateManager {
     }
 
     var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.8.15"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.8.16"
     }
 
     /// Silent background check once every 24 hours (0% CPU when not due)
