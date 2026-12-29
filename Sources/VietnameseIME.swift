@@ -1374,46 +1374,64 @@ final class VietnameseIMEManager: @unchecked Sendable {
         return nil
     }
 
-    /// Battle-tested OpenKey-style replacement injection:
-    /// - Reuses ONE private CGEventSource so there is zero allocation jitter while typing fast
-    /// - Clears flags so held Shift/CapsLock never leaks into Delete or replacement chars
-    /// - Posts Backspaces + 1 Unicode character per keyDown/keyUp pair strictly in FIFO order via `tapPostEvent(proxy)`
-    ///   (prevents Electron/Chromium/Monaco from dropping or reordering multi-character Unicode events!)
+    /// Battle-tested hybrid replacement injection for macOS (AppKit + WKWebView + Chromium/Electron):
+    /// - Reuses ONE private CGEventSource and clears flags + autorepeat so Shift/CapsLock never leaks
+    /// - Injects via `tapPostEvent(proxy)` for strict FIFO ordering (prevents next fast keystroke from overtaking replacement)
+    /// - Adds short calibrated micro-delays (Delete -> 3.5–5ms -> 1 Unicode char/event with 0.7ms gap) so
+    ///   WKWebView/Electron/Chromium finish applying the Delete before receiving accented Unicode (fixes `vafo -> vo`, `thafnh -> thnh`)
     /// - Uses real `kVK_Space` keyCode for trailing spaces in macro/autocorrect commits
     private func sendReplacement(proxy: CGEventTapProxy, backspaces: Int, text: String) {
         let src = syntheticSource
 
         let postEvent: (CGEvent) -> Void = { ev in
             ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
+            ev.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
             ev.flags = []
             ev.tapPostEvent(proxy)
         }
 
-        for _ in 0..<backspaces {
+        for i in 0..<backspaces {
             if let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Delete), keyDown: true),
                let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Delete), keyDown: false) {
                 postEvent(down)
+                usleep(120)
                 postEvent(up)
+                if i + 1 < backspaces {
+                    usleep(450)
+                }
             }
         }
 
+        // Critical sync gap so WKWebView (GODA Chat) & Electron/Chromium (Antigravity IDE, Chrome, Zalo)
+        // commit the Delete DOM mutation before receiving the replacement Unicode character!
+        if backspaces > 0 && !text.isEmpty {
+            let syncDelay: useconds_t = (backspaces >= 2) ? 5000 : 3500
+            usleep(syncDelay)
+        }
+
         // Send 1 scalar (BMP char or surrogate pair) per keyDown/keyUp pair
-        for ch in text {
+        let scalars = Array(text)
+        for (idx, ch) in scalars.enumerated() {
             if ch == " " {
                 if let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Space), keyDown: true),
                    let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Space), keyDown: false) {
                     postEvent(down)
+                    usleep(120)
                     postEvent(up)
                 }
-                continue
+            } else {
+                let units = Array(String(ch).utf16)
+                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                    postEvent(down)
+                    usleep(120)
+                    postEvent(up)
+                }
             }
-            let units = Array(String(ch).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                postEvent(down)
-                postEvent(up)
+            if idx + 1 < scalars.count {
+                usleep(650)
             }
         }
     }
