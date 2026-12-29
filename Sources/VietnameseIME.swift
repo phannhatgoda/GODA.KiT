@@ -302,12 +302,14 @@ final class TelexEngine {
             }
         }
 
-        // 4. Double trailing identical consonant on a Vietnamese-marked word (e.g. "được" -> "đượcc", "khôngg" -> "không")
+        // 4. Accidental double trailing identical consonant on a Vietnamese-marked word (e.g. "đượcc" -> "được", "khôngg" -> "không").
+        //    Keep 3+ identical trailing consonants intact (e.g. "mượnnnnnn", "khôngggg", "mìnhhhh") as intentional elongation!
         let chars = Array(candidate)
         if chars.count >= 3 && hasVietnameseMark() {
             let last = chars[chars.count - 1]
             let prev = chars[chars.count - 2]
-            if last == prev && !isVowel(last) && isValidCodaChar(last) {
+            let prev2 = chars.count >= 4 ? chars[chars.count - 3] : nil
+            if last == prev && prev2 != last && !isVowel(last) && isValidCodaChar(last) {
                 candidate = String(chars.dropLast())
             }
         }
@@ -614,14 +616,29 @@ final class TelexEngine {
                 if allowTranspositionG && (codaStr == "g" || codaStr == "gn") {
                     return true // e.g. "khoogn" -> "không", "nhuwgn" -> "nhưng"
                 }
-                if allowDoubleCoda && codaStr.count == 2 && codaSlots[0].base == codaSlots[1].base && isValidCodaChar(codaSlots[0].base) {
-                    return true // e.g. "dduwowccj" -> "được"
+                if allowDoubleCoda && isElongatedValidCoda(codaSlots, validCodas: validCodas) {
+                    return true // e.g. "dduwowccj" -> "được", "mượnnnnnnnnn", "khôngggggg", "mìnhhhhh"
                 }
             }
             return false
         }
 
         return true
+    }
+
+    /// Returns true if `codaSlots` is a valid Vietnamese coda with 1 or more repeated copies of its final consonant
+    /// (covers accidental double-tap like "đượcc" and expressive elongation like "mượnnnnnnnnn", "khôngggggg", "mìnhhhhh").
+    private func isElongatedValidCoda(_ codaSlots: [CharSlot], validCodas: Set<String>) -> Bool {
+        guard codaSlots.count >= 2, let last = codaSlots.last?.base, isValidCodaChar(last) else {
+            return false
+        }
+        var end = codaSlots.count
+        while end >= 2 && codaSlots[end - 2].base == last {
+            end -= 1
+        }
+        guard end < codaSlots.count else { return false }
+        let base = String(codaSlots[0..<end].map(\.base))
+        return validCodas.contains(base)
     }
 
     private func isValidOnsetPrefix(_ onsetSlots: [CharSlot]) -> Bool {
