@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.KiT"
-    private let appVersion = "1.8.9"
+    private let appVersion = "1.8.10"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.KiT"
     private let launchAgentLabel = "com.goda.kit"
 
@@ -296,7 +296,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var imeParentItem: NSMenuItem!
     private var imeEnableItem: NSMenuItem!
+    private var imeGrantPermissionItem: NSMenuItem!
     private var imeSwitchModeItem: NSMenuItem!
+    private var imePermissionTimer: Timer?
+    private var imePermissionPollsLeft = 0
     private var imeExcludeFrontAppItem: NSMenuItem!
     private var imeMethodItems: [InputMethodType: NSMenuItem] = [:]
     private var imeToneItems: [TonePlacementStyle: NSMenuItem] = [:]
@@ -415,7 +418,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if imeEnabled {
             if !VietnameseIMEManager.shared.start() {
-                imeEnabled = false
+                // Keep imeEnabled = true so every reinstall/update automatically re-requests permission
+                // and auto-starts the Vietnamese IME the instant permission is granted!
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    self?.requestAccessibilityPermissionAndAutoStart()
+                }
             }
             updateIMEMenuItems()
         }
@@ -486,6 +493,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         imeEnableItem = NSMenuItem(title: "Bật bộ gõ Tiếng Việt", action: #selector(toggleIMEEnabled), keyEquivalent: "")
         imeEnableItem.target = self
         imeMenu.addItem(imeEnableItem)
+
+        imeGrantPermissionItem = NSMenuItem(title: "Cấp quyền gõ Tiếng Việt (Mở Cài đặt)...", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        imeGrantPermissionItem.target = self
+        imeGrantPermissionItem.isHidden = true
+        imeMenu.addItem(imeGrantPermissionItem)
 
         imeSwitchModeItem = NSMenuItem(title: "Tiếng Việt  (⌥Z)", action: #selector(switchIMEMode), keyEquivalent: "")
         imeSwitchModeItem.target = self
@@ -897,12 +909,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ime = VietnameseIMEManager.shared
         let running = ime.isRunning
         let isVN = ime.isVietnameseMode
+        let waitingPerm = !running && imeEnabled && !ime.hasAccessibilityPermission()
 
-        imeParentItem.title = running
-            ? "Bộ gõ Tiếng Việt (\(ime.inputMethod.title) • \(isVN ? "V" : "E"))"
-            : "Bộ gõ Tiếng Việt (Đang TẮT)"
-        imeEnableItem.title = running ? "Đang BẬT bộ gõ (Bấm để tắt)" : "Bật bộ gõ Tiếng Việt"
-        imeEnableItem.state = running ? .on : .off
+        if running {
+            imeParentItem.title = "Bộ gõ Tiếng Việt (\(ime.inputMethod.title) • \(isVN ? "V" : "E"))"
+            imeEnableItem.title = "Đang BẬT bộ gõ (Bấm để tắt)"
+            imeEnableItem.state = .on
+            imeGrantPermissionItem.isHidden = true
+        } else if waitingPerm {
+            imeParentItem.title = "Bộ gõ Tiếng Việt (Chờ cấp quyền)"
+            imeEnableItem.title = "Tắt chờ cấp quyền bộ gõ"
+            imeEnableItem.state = .mixed
+            imeGrantPermissionItem.isHidden = false
+        } else {
+            imeParentItem.title = "Bộ gõ Tiếng Việt (Đang TẮT)"
+            imeEnableItem.title = "Bật bộ gõ Tiếng Việt"
+            imeEnableItem.state = .off
+            imeGrantPermissionItem.isHidden = true
+        }
 
         imeSwitchModeItem.isEnabled = running
         imeSwitchModeItem.state = (running && isVN) ? .on : .off
@@ -933,21 +957,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         imeMacrosToggleItem.state = ime.macrosEnabled ? .on : .off
     }
 
+    private func requestAccessibilityPermissionAndAutoStart() {
+        // Safe: no CGEventTap is running yet, so activating and showing macOS's native prompt cannot deadlock.
+        NSApp.activate(ignoringOtherApps: true)
+        let key = "AXTrustedCheckOptionPrompt" as CFString
+        let opts = [key: true] as CFDictionary
+        let trustedNow = AXIsProcessTrustedWithOptions(opts)
+
+        if trustedNow {
+            imePermissionTimer?.invalidate()
+            imePermissionTimer = nil
+            if imeEnabled {
+                _ = VietnameseIMEManager.shared.start()
+            }
+            updateIMEMenuItems()
+            if let m = lastMetrics { refreshStatusBarImage(with: m) }
+            return
+        }
+
+        // Poll lightly every 2s (for up to 2 minutes) so the IME starts AUTOMATICALLY
+        // the moment the user toggles GODA.KiT ON in System Settings!
+        imePermissionTimer?.invalidate()
+        imePermissionPollsLeft = 60
+        let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self = self else {
+                    timer.invalidate()
+                    return
+                }
+                self.imePermissionPollsLeft -= 1
+                if VietnameseIMEManager.shared.hasAccessibilityPermission() {
+                    timer.invalidate()
+                    self.imePermissionTimer = nil
+                    if self.imeEnabled {
+                        _ = VietnameseIMEManager.shared.start()
+                    }
+                    self.updateIMEMenuItems()
+                    if let m = self.lastMetrics {
+                        self.refreshStatusBarImage(with: m)
+                    }
+                } else if self.imePermissionPollsLeft <= 0 || !self.imeEnabled {
+                    timer.invalidate()
+                    self.imePermissionTimer = nil
+                }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        imePermissionTimer = t
+    }
+
+    @objc private func openAccessibilitySettings() {
+        requestAccessibilityPermissionAndAutoStart()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     @objc private func toggleIMEEnabled() {
         if VietnameseIMEManager.shared.isRunning {
+            imePermissionTimer?.invalidate()
+            imePermissionTimer = nil
             VietnameseIMEManager.shared.stop()
             imeEnabled = false
+        } else if imeEnabled && !VietnameseIMEManager.shared.hasAccessibilityPermission() {
+            // Cancel waiting state cleanly when user clicks toggle while waiting
+            imePermissionTimer?.invalidate()
+            imePermissionTimer = nil
+            imeEnabled = false
         } else {
-            if VietnameseIMEManager.shared.start() {
-                imeEnabled = true
-            } else {
-                imeEnabled = false
-                // Safe native prompt: no CGEventTap is running and no competing NSAlert is shown,
-                // so macOS shows the official permission dialog AND auto-adds GODA.KiT to the list!
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    let key = "AXTrustedCheckOptionPrompt" as CFString
-                    let opts = [key: true] as CFDictionary
-                    _ = AXIsProcessTrustedWithOptions(opts)
+            imeEnabled = true
+            if !VietnameseIMEManager.shared.start() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.requestAccessibilityPermissionAndAutoStart()
                 }
             }
         }

@@ -42,9 +42,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.8.9</string>
+    <string>1.8.10</string>
     <key>CFBundleVersion</key>
-    <string>189</string>
+    <string>190</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -55,7 +55,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Prefer a stable local code-signing identity so macOS preserves Accessibility & Screen Recording permissions across rebuilds
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"GODA ONE Code Signing"'; then
+    SIGN_ID="GODA ONE Code Signing"
+  else
+    SIGN_ID="-"
+  fi
+fi
+echo "Signing with: $SIGN_ID"
+codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE" >/dev/null 2>&1 || codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
 echo "Installed: $APP_BUNDLE"
 echo "Run with: open \"$APP_BUNDLE\""
