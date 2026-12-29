@@ -114,6 +114,7 @@ final class TelexEngine {
     private var rawHistory: [RawEntry] = []
     private var restoredAsForeign = false
     private var autoUpgradedUO = false
+    private var editingRestoredWord = false
     private var lastCommitted: CommittedSnapshot?
 
     var currentOutput: String { lastRendered }
@@ -125,6 +126,7 @@ final class TelexEngine {
         lastRendered = ""
         restoredAsForeign = false
         autoUpgradedUO = false
+        editingRestoredWord = false
     }
 
     /// Clears active word buffer AND last-committed Space history (e.g. click, Return, Arrows, Cmd shortcuts).
@@ -163,6 +165,7 @@ final class TelexEngine {
                     lastRendered = snap.lastRendered
                     restoredAsForeign = snap.restoredAsForeign
                     autoUpgradedUO = snap.autoUpgradedUO
+                    editingRestoredWord = !snap.restoredAsForeign
                     lastCommitted = nil
                 } else {
                     lastCommitted = snap
@@ -804,11 +807,16 @@ final class TelexEngine {
 
     private func applyCircumflexWithStatus(for vowel: Character) -> ModOutcome {
         guard let idx = slots.lastIndex(where: { $0.base == vowel }) else { return .ignored }
-        // Only merge vowels within the same vowel cluster (e.g. "tooi" -> "tôi", "choxo" -> "chỗ", "toio" -> "tôi").
-        // Never jump backwards across a consonant coda — prevents English words like
-        // "express", "data", "manage", "banana", "photo", "expect", "repeat", "remember", "meme" from getting mangled!
+        // During normal forward typing, only merge vowels within the same vowel cluster
+        // (so English words like "express", "data", "manage", "banana", "photo" never get mangled).
+        // When the user just Backspaced after Space to fix a missing mark (e.g. "hien <ej" -> "hiện",
+        // "viec <ej" -> "việc", "van <ax" -> "vẫn", "dau <as" -> "dấu"), allow jumping over valid codas!
         for i in (idx + 1)..<slots.count {
-            if !isVowel(slots[i].base) {
+            let b = slots[i].base
+            if !isVowel(b) {
+                if editingRestoredWord && isValidCodaChar(b) {
+                    continue
+                }
                 return .ignored
             }
         }
@@ -898,6 +906,28 @@ final class TelexEngine {
                         slots[i + 1].mod = .horn
                         rebalanceToneIfNeeded()
                         return .applied
+                    }
+                }
+            }
+        }
+
+        // Special case: "ua" (not preceded by 'q', e.g. "chua", "mua", "cua", "sua", "lua") + 'w' -> "ưa"
+        // because "uă" does not exist in Vietnamese!
+        if slots.count >= 2 {
+            for i in stride(from: slots.count - 2, through: 0, by: -1) {
+                if slots[i].base == "u" && slots[i + 1].base == "a" && slots[i + 1].mod == .none {
+                    let isQu = (i > 0 && slots[i - 1].base == "q")
+                    if !isQu {
+                        if slots[i].mod == .horn {
+                            slots[i].mod = .none
+                            rebalanceToneIfNeeded()
+                            return .undone
+                        }
+                        if slots[i].mod == .none {
+                            slots[i].mod = .horn
+                            rebalanceToneIfNeeded()
+                            return .applied
+                        }
                     }
                 }
             }
@@ -1008,6 +1038,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
 
     private let engine = TelexEngine()
     private let stateLock = NSLock()
+    private let syntheticSource = CGEventSource(stateID: .privateState)
     private var eventTap: CFMachPort?
     private var tapRunLoop: CFRunLoop?
     private var tapThread: Thread?
@@ -1246,7 +1277,9 @@ final class VietnameseIMEManager: @unchecked Sendable {
 
     private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            NSLog("[GODA.KiT IME] Event tap disabled (%d) — re-enabling and resetting buffer", type.rawValue)
             stateLock.lock()
+            engine.resetAll()
             let tap = eventTap
             stateLock.unlock()
             if let tap = tap {
@@ -1341,10 +1374,14 @@ final class VietnameseIMEManager: @unchecked Sendable {
         return nil
     }
 
-    /// Injects synthetic Backspaces + Unicode replacement directly at `proxy` (strict FIFO order with zero `usleep` stall!).
-    /// Uses `.privateState` and clears modifier flags so held Shift/CapsLock during fast typing never leaks into Delete or replacement chars.
+    /// Battle-tested OpenKey-style replacement injection:
+    /// - Reuses ONE private CGEventSource so there is zero allocation jitter while typing fast
+    /// - Clears flags so held Shift/CapsLock never leaks into Delete or replacement chars
+    /// - Posts Backspaces + 1 Unicode character per keyDown/keyUp pair strictly in FIFO order via `tapPostEvent(proxy)`
+    ///   (prevents Electron/Chromium/Monaco from dropping or reordering multi-character Unicode events!)
+    /// - Uses real `kVK_Space` keyCode for trailing spaces in macro/autocorrect commits
     private func sendReplacement(proxy: CGEventTapProxy, backspaces: Int, text: String) {
-        let src = CGEventSource(stateID: .privateState)
+        let src = syntheticSource
 
         let postEvent: (CGEvent) -> Void = { ev in
             ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
@@ -1360,21 +1397,23 @@ final class VietnameseIMEManager: @unchecked Sendable {
             }
         }
 
-        if !text.isEmpty {
-            let utf16 = Array(text.utf16)
-            // Chunk in <= 16 UTF-16 code units to avoid macOS CGEvent unicode buffer limits on long macros
-            var offset = 0
-            while offset < utf16.count {
-                let end = min(utf16.count, offset + 16)
-                let slice = Array(utf16[offset..<end])
-                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                    down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
-                    up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
+        // Send 1 scalar (BMP char or surrogate pair) per keyDown/keyUp pair
+        for ch in text {
+            if ch == " " {
+                if let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Space), keyDown: true),
+                   let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Space), keyDown: false) {
                     postEvent(down)
                     postEvent(up)
                 }
-                offset = end
+                continue
+            }
+            let units = Array(String(ch).utf16)
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                postEvent(down)
+                postEvent(up)
             }
         }
     }
