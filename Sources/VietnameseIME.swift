@@ -46,6 +46,18 @@ final class TelexEngine {
         var isDStroke: Bool = false
     }
 
+    private enum RawRole: Equatable {
+        case base
+        case tone
+        case dStroke
+        case mod
+    }
+
+    private struct RawEntry {
+        var char: Character
+        var role: RawRole
+    }
+
     var inputMethod: InputMethodType = .telex
     var toneStyle: TonePlacementStyle = .modern
     var smartAutoFix: Bool = true
@@ -63,7 +75,7 @@ final class TelexEngine {
 
     private var slots: [CharSlot] = []
     private var lastRendered: String = ""
-    private var rawHistory: [Character] = []
+    private var rawHistory: [RawEntry] = []
     private var restoredAsForeign = false
     private var autoUpgradedUO = false
 
@@ -77,12 +89,51 @@ final class TelexEngine {
         autoUpgradedUO = false
     }
 
-    /// Handles Backspace cleanly without locking out Vietnamese composition
+    /// Handles Backspace cleanly while keeping slots, rawHistory, and lastRendered strictly in sync.
     func handleBackspace() -> Bool {
-        guard !slots.isEmpty else { return false }
-        slots.removeLast()
-        if !rawHistory.isEmpty { rawHistory.removeLast() }
-        restoredAsForeign = false
+        guard !slots.isEmpty else {
+            reset()
+            return false
+        }
+
+        if restoredAsForeign {
+            slots.removeLast()
+            if !rawHistory.isEmpty { rawHistory.removeLast() }
+            if slots.isEmpty {
+                reset()
+                return true
+            }
+            lastRendered = String(rawHistory.map(\.char))
+            // If user backspaced enough that the prefix is valid Vietnamese again (e.g. "Dash" -> "Da"),
+            // seamlessly re-enable Vietnamese composition for subsequent typing!
+            if isValidVietnameseStructure() {
+                restoredAsForeign = false
+            }
+            return true
+        }
+
+        let removed = slots.removeLast()
+        // Remove matching last base character from rawHistory
+        if let baseIdx = rawHistory.lastIndex(where: { $0.role == .base }) {
+            rawHistory.remove(at: baseIdx)
+        } else if !rawHistory.isEmpty {
+            rawHistory.removeLast()
+        }
+        // Clean up orphaned modifier/tone/dStroke metadata whose target no longer exists
+        if removed.isDStroke || !slots.contains(where: { $0.isDStroke }) {
+            rawHistory.removeAll(where: { $0.role == .dStroke })
+        }
+        if !hasAnyVowel() || !slots.contains(where: { $0.tone != .none }) {
+            rawHistory.removeAll(where: { $0.role == .tone })
+        }
+        if removed.mod != .none && !slots.contains(where: { $0.mod != .none }) {
+            rawHistory.removeAll(where: { $0.role == .mod })
+        }
+
+        if slots.isEmpty {
+            reset()
+            return true
+        }
         rebalanceToneIfNeeded()
         lastRendered = render()
         return true
@@ -90,23 +141,23 @@ final class TelexEngine {
 
     /// Called when Space/Punctuation finishes a word:
     /// 1) Applies macros (gõ tắt) if enabled.
-    /// 2) Applies Laban-style smart typo & transposition autocorrect if enabled.
+    /// 2) Applies Laban-style smart typo & transposition autocorrect if enabled (never on foreign/English words).
     func processWordCommit() -> (backspaces: Int, text: String)? {
         guard !lastRendered.isEmpty else { return nil }
         let original = lastRendered
         let wasForeign = restoredAsForeign
         defer { reset() }
 
-        // 1. User macros (gõ tắt)
-        if macrosEnabled && !wasForeign {
+        // 1. User macros (gõ tắt) — works even for consonant-only shortcuts like "vn", "dc", "bt", "ntn"
+        if macrosEnabled {
             let key = original.lowercased()
             if let expansion = macros[key] {
                 return (original.count, matchCapitalization(from: original, to: expansion))
             }
         }
 
-        // 2. Laban-style smart typo & transposition autocorrect
-        if smartAutoFix {
+        // 2. Laban-style smart typo & transposition autocorrect (Vietnamese words only!)
+        if smartAutoFix && !wasForeign {
             if let fixed = labanAutocorrect(word: original), fixed != original {
                 return (original.count, matchCapitalization(from: original, to: fixed))
             }
@@ -219,6 +270,32 @@ final class TelexEngine {
         return (candidate != lower) ? candidate : nil
     }
 
+    private func rawString() -> String {
+        String(rawHistory.map(\.char))
+    }
+
+    /// Restores the word to plain literal characters and resyncs slots + rawHistory + lastRendered
+    /// so subsequent keystrokes and Backspaces NEVER desync.
+    private func switchToForeign(prevRendered: String, typedChar: Character) -> (backspaces: Int, text: String)? {
+        restoredAsForeign = true
+        let rawStr = rawString()
+        slots = rawHistory.map { entry in
+            let lower = Character(String(entry.char).lowercased())
+            let isUpper = String(entry.char) != String(entry.char).lowercased()
+            return CharSlot(base: lower, isUpper: isUpper)
+        }
+        rawHistory = rawHistory.map { RawEntry(char: $0.char, role: .base) }
+        lastRendered = rawStr
+        return computeDiff(from: prevRendered, to: rawStr, typedChar: typedChar)
+    }
+
+    private func canAcceptVietnameseToneKey() -> Bool {
+        guard !slots.isEmpty, hasAnyVowel() else { return false }
+        // Only apply tone keys when the current prefix is a valid Vietnamese syllable structure
+        // (prevents "logs" -> "lóg", "dark" -> "dảk", "dash" -> "dáh", while allowing "dduwowccj" -> "được")
+        return isValidVietnameseStructure(allowTranspositionG: false, allowDoubleCoda: true)
+    }
+
     /// Processes an ASCII letter or VNI digit.
     /// Returns `(backspacesToSend, replacementText)` if the screen text needs updating, or `nil` to pass through.
     func processLetter(_ ch: Character) -> (backspaces: Int, text: String)? {
@@ -238,50 +315,128 @@ final class TelexEngine {
             return nil
         }
 
-        // If this word was already detected as English/foreign (e.g. "laban", "google"), pass through raw chars
+        // If this word was already detected as English/foreign (e.g. "dashboard", "vnexpress", "google"),
+        // pass through raw characters directly with zero modification.
         if restoredAsForeign {
-            rawHistory.append(ch)
+            rawHistory.append(RawEntry(char: ch, role: .base))
             slots.append(CharSlot(base: lower, isUpper: isUpper))
             lastRendered.append(ch)
             return nil
         }
 
         let prevRendered = lastRendered
+        var role: RawRole = .base
         var modified = false
 
         if inputMethod == .telex {
             // 1. Tone keys: s, f, r, x, j, z
             if let tone = telexToneForKey(lower), !slots.isEmpty, hasAnyVowel() {
-                if applyTone(tone) { modified = true }
+                if currentTone() == tone && tone != .none {
+                    // Double tone key undo (e.g. "das" + "s" -> "das"):
+                    // remove the previous consumed tone key so rawHistory NEVER gets a phantom double "ss"/"xx"!
+                    clearTones()
+                    rawHistory.removeAll(where: { $0.role == .tone })
+                    modified = false
+                } else if canAcceptVietnameseToneKey(), applyTone(tone) {
+                    if tone == .none {
+                        // 'z'/'0' explicitly removes tone
+                        rawHistory.removeAll(where: { $0.role == .tone })
+                    } else {
+                        // Different tone key (e.g. "expr" replacing 'x' with 'r', "safar" replacing 'f' with 'r'):
+                        // demote the old tone entry to .base instead of deleting it so English auto-restore preserves every letter!
+                        for i in rawHistory.indices where rawHistory[i].role == .tone {
+                            rawHistory[i].role = .base
+                        }
+                        role = .tone
+                    }
+                    modified = true
+                }
             }
-            // 2. dd -> đ
+            // 2. dd -> đ (only at onset/final position when structure is still valid)
             if !modified && lower == "d" {
-                if applyDStroke() { modified = true }
+                let dOutcome = applyDStrokeWithStatus()
+                if dOutcome == .applied {
+                    role = .dStroke
+                    modified = true
+                } else if dOutcome == .undone {
+                    rawHistory.removeAll(where: { $0.role == .dStroke })
+                }
             }
             // 3. Circumflex: aa -> â, ee -> ê, oo -> ô (preserves existing tone: choxo -> chỗ)
             if !modified && (lower == "a" || lower == "e" || lower == "o") {
-                if applyCircumflex(for: lower) { modified = true }
+                let cOutcome = applyCircumflexWithStatus(for: lower)
+                if cOutcome == .applied {
+                    role = .mod
+                    modified = true
+                } else if cOutcome == .undone {
+                    if let idx = rawHistory.lastIndex(where: { $0.role == .mod && Character(String($0.char).lowercased()) == lower }) {
+                        rawHistory.remove(at: idx)
+                    }
+                }
             }
             // 4. w -> ă, ơ, ư, ươ
             if !modified && lower == "w" {
-                if applyWModifier(isUpper: isUpper) { modified = true }
+                let wOutcome = applyWModifierWithStatus()
+                if wOutcome == .applied {
+                    role = .mod
+                    modified = true
+                } else if wOutcome == .undone {
+                    if let idx = rawHistory.lastIndex(where: { $0.role == .mod && Character(String($0.char).lowercased()) == "w" }) {
+                        rawHistory.remove(at: idx)
+                    }
+                }
             }
         } else {
             // VNI input method
             if let tone = vniToneForKey(lower), !slots.isEmpty, hasAnyVowel() {
-                if applyTone(tone) { modified = true }
+                if currentTone() == tone && tone != .none {
+                    clearTones()
+                    rawHistory.removeAll(where: { $0.role == .tone })
+                    modified = false
+                } else if canAcceptVietnameseToneKey(), applyTone(tone) {
+                    if tone == .none {
+                        // 'z'/'0' explicitly removes tone
+                        rawHistory.removeAll(where: { $0.role == .tone })
+                    } else {
+                        // Different tone key (e.g. "expr" replacing 'x' with 'r', "safar" replacing 'f' with 'r'):
+                        // demote the old tone entry to .base instead of deleting it so English auto-restore preserves every letter!
+                        for i in rawHistory.indices where rawHistory[i].role == .tone {
+                            rawHistory[i].role = .base
+                        }
+                        role = .tone
+                    }
+                    modified = true
+                }
             }
             if !modified && lower == "9" {
-                if applyDStroke() { modified = true }
+                let dOutcome = applyDStrokeWithStatus()
+                if dOutcome == .applied {
+                    role = .dStroke
+                    modified = true
+                } else if dOutcome == .undone {
+                    rawHistory.removeAll(where: { $0.role == .dStroke })
+                }
             }
             if !modified && lower == "6" {
-                if applyVNICircumflex() { modified = true }
+                let cOutcome = applyVNICircumflexWithStatus()
+                if cOutcome == .applied { role = .mod; modified = true }
+                else if cOutcome == .undone {
+                    if let idx = rawHistory.lastIndex(where: { $0.role == .mod && $0.char == "6" }) { rawHistory.remove(at: idx) }
+                }
             }
             if !modified && lower == "7" {
-                if applyVNIHorn() { modified = true }
+                let hOutcome = applyVNIHornWithStatus()
+                if hOutcome == .applied { role = .mod; modified = true }
+                else if hOutcome == .undone {
+                    if let idx = rawHistory.lastIndex(where: { $0.role == .mod && $0.char == "7" }) { rawHistory.remove(at: idx) }
+                }
             }
             if !modified && lower == "8" {
-                if applyVNIBreve() { modified = true }
+                let bOutcome = applyVNIBreveWithStatus()
+                if bOutcome == .applied { role = .mod; modified = true }
+                else if bOutcome == .undone {
+                    if let idx = rawHistory.lastIndex(where: { $0.role == .mod && $0.char == "8" }) { rawHistory.remove(at: idx) }
+                }
             }
         }
 
@@ -301,16 +456,13 @@ final class TelexEngine {
             rebalanceToneIfNeeded()
         }
 
-        rawHistory.append(ch)
+        rawHistory.append(RawEntry(char: ch, role: role))
 
-        // Laban-style Smart Auto-Fix #2:
-        // Detect impossible Vietnamese syllable structure (Vowel -> Consonant -> Vowel, e.g. "lâban", "gôgle", "sẻver")
-        // and automatically restore the raw English word!
-        if smartAutoFix && hasVietnameseMark() && violatesVietnameseSyllable() {
-            restoredAsForeign = true
-            let rawStr = String(rawHistory)
-            lastRendered = rawStr
-            return computeDiff(from: prevRendered, to: rawStr, typedChar: ch)
+        // Real-time Vietnamese phonotactic check:
+        // Immediately restore English words the instant they violate Vietnamese onset, vowel, or coda rules
+        // (e.g. "vn" in vnexpress, "ah" in Dashboard, "pr" in express, "cl" in class, "st" in status, "ơe" in power).
+        if smartAutoFix && !isValidVietnameseStructure() {
+            return switchToForeign(prevRendered: prevRendered, typedChar: ch)
         }
 
         let newRendered = render()
@@ -333,31 +485,116 @@ final class TelexEngine {
         return (backspaces, replacement)
     }
 
-    // MARK: - Phonotactic Validation (English Auto-Restore)
+    // MARK: - Phonotactic Validation (Vietnamese vs English/Foreign)
 
     private func hasVietnameseMark() -> Bool {
         slots.contains { $0.mod != .none || $0.tone != .none || $0.isDStroke }
     }
 
-    /// Returns true if slots contain Vowel -> Consonant -> Vowel (impossible in a single Vietnamese syllable, e.g. "laban", "google", "server").
-    private func violatesVietnameseSyllable() -> Bool {
-        var seenVowel = false
-        var seenConsonantAfterVowel = false
+    private func isForeignBaseChar(_ c: Character) -> Bool {
+        c == "f" || c == "j" || c == "w" || c == "z"
+    }
+
+    /// Validates whether `slots` is a valid Vietnamese syllable or valid in-progress prefix.
+    /// Rejects English onsets ("vn", "st", "cl", "sh", "pr"...), invalid codas ("ah", "hb", "pr", "v", "k", "r", "s"...),
+    /// impossible vowel transitions ("ơe", "ei", "ă*", "âi"...), and Vowel-Consonant-Vowel ("google", "laban", "macos").
+    private func isValidVietnameseStructure(allowTranspositionG: Bool = true, allowDoubleCoda: Bool = true) -> Bool {
+        guard !slots.isEmpty else { return true }
+
+        // 1. No foreign base letters anywhere
         for s in slots {
-            // f, j, w, z never exist as base letters in Vietnamese syllables (e.g. "word", "work", "file", "json")
-            if s.base == "f" || s.base == "j" || s.base == "w" || s.base == "z" {
+            if isForeignBaseChar(s.base) { return false }
+        }
+
+        // 2. Split into: onset | vowelCluster | coda
+        guard let firstVowelIdx = slots.firstIndex(where: { isVowel($0.base) }) else {
+            // Consonant-only prefix so far -> validate onset!
+            return isValidOnsetPrefix(slots)
+        }
+
+        let onsetSlots = Array(slots[0..<firstVowelIdx])
+        if !onsetSlots.isEmpty && !isValidOnsetPrefix(onsetSlots) {
+            return false
+        }
+
+        // Collect vowel cluster; reject Vowel -> Consonant -> Vowel (impossible in 1 Vietnamese syllable)
+        var idx = firstVowelIdx
+        var vowelEndIdx = firstVowelIdx
+        while idx < slots.count && isVowel(slots[idx].base) {
+            vowelEndIdx = idx
+            idx += 1
+        }
+        let codaSlots = Array(slots[(vowelEndIdx + 1)...])
+        if codaSlots.contains(where: { isVowel($0.base) }) {
+            return false
+        }
+
+        // 3. Validate vowel cluster transitions (ignore leading 'u' in "qu" and 'i' in "gi")
+        var vStart = firstVowelIdx
+        if vowelEndIdx > firstVowelIdx {
+            if firstVowelIdx > 0 && slots[firstVowelIdx - 1].base == "q" && slots[firstVowelIdx].base == "u" {
+                vStart += 1
+            } else if firstVowelIdx > 0 && slots[firstVowelIdx - 1].base == "g" && slots[firstVowelIdx].base == "i" {
+                vStart += 1
+            }
+        }
+        if vowelEndIdx > vStart {
+            for i in vStart..<vowelEndIdx {
+                let a = slots[i]
+                let b = slots[i + 1]
+                // Reject "ei" (e.g. "design", "being", "receive", "height") — does not exist in Vietnamese
+                if a.base == "e" && a.mod == .none && b.base == "i" { return false }
+                // Reject impossible modded vowel continuations (e.g. "power" -> "pơe", "lower" -> "lơe")
+                switch (a.base, a.mod) {
+                case ("a", .breve): return false
+                case ("a", .circumflex): if b.base != "u" && b.base != "y" { return false }
+                case ("e", .circumflex): if b.base != "u" { return false }
+                case ("o", .circumflex): if b.base != "i" { return false }
+                case ("o", .horn): if b.base != "i" { return false }
+                case ("u", .horn): if b.base != "a" && b.base != "i" && b.base != "o" && b.base != "u" { return false }
+                default: break
+                }
+            }
+        }
+
+        // 4. Validate coda (consonants after vowel cluster)
+        if !codaSlots.isEmpty {
+            let codaStr = String(codaSlots.map(\.base))
+            let validCodas: Set<String> = ["c", "ch", "m", "n", "ng", "nh", "p", "t"]
+            if validCodas.contains(codaStr) {
                 return true
             }
-            if isVowel(s.base) {
-                if seenConsonantAfterVowel {
-                    return true
+            // Allow narrow Laban-style transposition patterns ONLY when the word already has a Vietnamese mark
+            if smartAutoFix && hasVietnameseMark() {
+                if allowTranspositionG && (codaStr == "g" || codaStr == "gn") {
+                    return true // e.g. "khoogn" -> "không", "nhuwgn" -> "nhưng"
                 }
-                seenVowel = true
-            } else {
-                if seenVowel {
-                    seenConsonantAfterVowel = true
+                if allowDoubleCoda && codaStr.count == 2 && codaSlots[0].base == codaSlots[1].base && isValidCodaChar(codaSlots[0].base) {
+                    return true // e.g. "dduwowccj" -> "được"
                 }
             }
+            return false
+        }
+
+        return true
+    }
+
+    private func isValidOnsetPrefix(_ onsetSlots: [CharSlot]) -> Bool {
+        if onsetSlots.isEmpty { return true }
+        let str = String(onsetSlots.map(\.base))
+        if onsetSlots.count == 1 {
+            return !isForeignBaseChar(onsetSlots[0].base)
+        }
+        if onsetSlots.count == 2 {
+            // Allow Laban typo "đn..." (e.g. "đnag" -> "đang") when explicitly typed with dd -> đ
+            if onsetSlots[0].isDStroke && onsetSlots[1].base == "n" {
+                return true
+            }
+            let valid2: Set<String> = ["ch", "gh", "kh", "ng", "nh", "ph", "th", "tr"]
+            return valid2.contains(str)
+        }
+        if onsetSlots.count == 3 {
+            return str == "ngh"
         }
         return false
     }
@@ -426,121 +663,126 @@ final class TelexEngine {
         return true
     }
 
-    private func applyDStroke() -> Bool {
-        guard let idx = slots.lastIndex(where: { $0.base == "d" }) else { return false }
+    private enum ModOutcome {
+        case ignored
+        case applied
+        case undone
+    }
+
+    private func applyDStrokeWithStatus() -> ModOutcome {
+        guard let idx = slots.lastIndex(where: { $0.base == "d" }) else { return .ignored }
         if idx == 0 || idx == slots.count - 1 {
             if slots[idx].isDStroke {
                 slots[idx].isDStroke = false
-                return false
+                return .undone
             } else {
                 slots[idx].isDStroke = true
-                return true
+                return .applied
             }
         }
-        return false
+        return .ignored
     }
 
     private func isValidCodaChar(_ c: Character) -> Bool {
         c == "c" || c == "h" || c == "m" || c == "n" || c == "g" || c == "p" || c == "t"
     }
 
-    private func applyCircumflex(for vowel: Character) -> Bool {
-        guard let idx = slots.lastIndex(where: { $0.base == vowel }) else { return false }
-        // Do not merge vowel across non-coda consonants (e.g. "server", "laban", "developer")
+    private func applyCircumflexWithStatus(for vowel: Character) -> ModOutcome {
+        guard let idx = slots.lastIndex(where: { $0.base == vowel }) else { return .ignored }
+        // Only merge vowels within the same vowel cluster (e.g. "tooi" -> "tôi", "choxo" -> "chỗ", "toio" -> "tôi").
+        // Never jump backwards across a consonant coda — prevents English words like
+        // "express", "data", "manage", "banana", "photo", "expect", "repeat", "remember", "meme" from getting mangled!
         for i in (idx + 1)..<slots.count {
-            let b = slots[i].base
-            if !isVowel(b) && !isValidCodaChar(b) {
-                return false
+            if !isVowel(slots[i].base) {
+                return .ignored
             }
         }
         if slots[idx].mod == .circumflex {
             slots[idx].mod = .none
             rebalanceToneIfNeeded()
-            return false
+            return .undone
         }
         if slots[idx].mod == .none {
             slots[idx].mod = .circumflex
             rebalanceToneIfNeeded()
-            return true
+            return .applied
         }
-        return false
+        return .ignored
     }
 
-    private func applyVNICircumflex() -> Bool {
-        guard let idx = slots.lastIndex(where: { $0.base == "a" || $0.base == "e" || $0.base == "o" }) else { return false }
+    private func applyVNICircumflexWithStatus() -> ModOutcome {
+        guard let idx = slots.lastIndex(where: { $0.base == "a" || $0.base == "e" || $0.base == "o" }) else { return .ignored }
         if slots[idx].mod == .circumflex {
             slots[idx].mod = .none
             rebalanceToneIfNeeded()
-            return false
+            return .undone
         }
         slots[idx].mod = .circumflex
         rebalanceToneIfNeeded()
-        return true
+        return .applied
     }
 
-    private func applyVNIHorn() -> Bool {
+    private func applyVNIHornWithStatus() -> ModOutcome {
         if slots.count >= 2 {
             for i in stride(from: slots.count - 2, through: 0, by: -1) {
                 if slots[i].base == "u" && slots[i + 1].base == "o" {
                     if slots[i].mod == .horn && slots[i + 1].mod == .horn {
                         if autoUpgradedUO {
-                            // User typed habitual "uwow" -> absorb the redundant 'w' and keep "ươ"
                             autoUpgradedUO = false
-                            return true
+                            return .applied
                         }
                         slots[i].mod = .none
                         slots[i + 1].mod = .none
-                        return false
+                        return .undone
                     }
                     slots[i].mod = .horn
                     slots[i + 1].mod = .horn
                     rebalanceToneIfNeeded()
-                    return true
+                    return .applied
                 }
             }
         }
-        guard let idx = slots.lastIndex(where: { $0.base == "o" || $0.base == "u" }) else { return false }
+        guard let idx = slots.lastIndex(where: { $0.base == "o" || $0.base == "u" }) else { return .ignored }
         if slots[idx].mod == .horn {
             slots[idx].mod = .none
             rebalanceToneIfNeeded()
-            return false
+            return .undone
         }
         slots[idx].mod = .horn
         rebalanceToneIfNeeded()
-        return true
+        return .applied
     }
 
-    private func applyVNIBreve() -> Bool {
-        guard let idx = slots.lastIndex(where: { $0.base == "a" }) else { return false }
+    private func applyVNIBreveWithStatus() -> ModOutcome {
+        guard let idx = slots.lastIndex(where: { $0.base == "a" }) else { return .ignored }
         if slots[idx].mod == .breve {
             slots[idx].mod = .none
             rebalanceToneIfNeeded()
-            return false
+            return .undone
         }
         slots[idx].mod = .breve
         rebalanceToneIfNeeded()
-        return true
+        return .applied
     }
 
-    private func applyWModifier(isUpper: Bool) -> Bool {
+    private func applyWModifierWithStatus() -> ModOutcome {
         if slots.count >= 2 {
             for i in stride(from: slots.count - 2, through: 0, by: -1) {
                 if slots[i].base == "u" && slots[i + 1].base == "o" {
                     if slots[i].mod == .horn && slots[i + 1].mod == .horn {
                         if autoUpgradedUO {
-                            // User typed habitual "uwow" -> absorb the redundant 'w' and keep "ươ"
                             autoUpgradedUO = false
-                            return true
+                            return .applied
                         }
                         slots[i].mod = .none
                         slots[i + 1].mod = .none
-                        return false
+                        return .undone
                     }
                     if slots[i].mod == .none || slots[i + 1].mod == .none {
                         slots[i].mod = .horn
                         slots[i + 1].mod = .horn
                         rebalanceToneIfNeeded()
-                        return true
+                        return .applied
                     }
                 }
             }
@@ -552,18 +794,18 @@ final class TelexEngine {
             if slots[idx].mod == targetMod {
                 slots[idx].mod = .none
                 rebalanceToneIfNeeded()
-                return false
+                return .undone
             }
             if slots[idx].mod == .none {
                 slots[idx].mod = targetMod
                 rebalanceToneIfNeeded()
-                return true
+                return .applied
             }
         }
 
         // Only convert 'w' to 'ư' when modifying a preceding vowel (a/o/u);
         // keep leading/standalone 'w' literal so "website", "www", "windows", "word" always type cleanly!
-        return false
+        return .ignored
     }
 
     private func rebalanceToneIfNeeded() {
@@ -1013,9 +1255,10 @@ final class VietnameseIMEManager: @unchecked Sendable {
             }
         }
 
-        // Tiny 1.5ms yield so Chrome/Electron/IDE finishes processing Backspaces before inserting Unicode text
+        // Dynamic sync yield so Chrome/Electron/IDE finishes processing all Backspaces before inserting Unicode text
         if backspaces > 0 && !text.isEmpty {
-            usleep(1500)
+            let delay = useconds_t(min(6000, max(2000, backspaces * 900)))
+            usleep(delay)
         }
 
         if !text.isEmpty {
