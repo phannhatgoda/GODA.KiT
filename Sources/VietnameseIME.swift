@@ -1409,7 +1409,11 @@ final class VietnameseIMEManager: @unchecked Sendable {
             usleep(syncDelay)
         }
 
-        // Send 1 scalar (BMP char or surrogate pair) per keyDown/keyUp pair
+        // Send 1 scalar (BMP char or surrogate pair) per keyDown/keyUp pair.
+        // CRITICAL: Use unassigned dummy virtualKey `0x7F` (NOT `0x00` == `kVK_ANSI_A`!)
+        // so fast key rollover when 'a' is physically held down (e.g. `vafo`, `nafy`, `thafnh`, `kiaf`)
+        // never collides with `kVK_ANSI_A` and drops the accented character!
+        let unicodeDummyKey: CGKeyCode = 0x7F
         let scalars = Array(text)
         for (idx, ch) in scalars.enumerated() {
             if ch == " " {
@@ -1421,8 +1425,8 @@ final class VietnameseIMEManager: @unchecked Sendable {
                 }
             } else {
                 let units = Array(String(ch).utf16)
-                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                if let down = CGEvent(keyboardEventSource: src, virtualKey: unicodeDummyKey, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: src, virtualKey: unicodeDummyKey, keyDown: false) {
                     down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
                     up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
                     postEvent(down)
