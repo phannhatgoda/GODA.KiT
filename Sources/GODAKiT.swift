@@ -271,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastMetrics: SystemMetrics?
 
     private let appName = "GODA.KiT"
-    private let appVersion = "1.8.10"
+    private let appVersion = "1.8.11"
     private let repoURLString = "https://github.com/phannhatgoda/GODA.KiT"
     private let launchAgentLabel = "com.goda.kit"
 

@@ -58,6 +58,42 @@ final class TelexEngine {
         var role: RawRole
     }
 
+    private struct CommittedSnapshot {
+        var slots: [CharSlot]
+        var rawHistory: [RawEntry]
+        var lastRendered: String
+        var restoredAsForeign: Bool
+        var autoUpgradedUO: Bool
+        var trailingSpaces: Int
+    }
+
+    private static let vowelTables: [(base: Character, mod: VowelMod, chars: [Character])] = [
+        ("a", .none,       ["a", "á", "à", "ả", "ã", "ạ"]),
+        ("a", .circumflex, ["â", "ấ", "ầ", "ẩ", "ẫ", "ậ"]),
+        ("a", .breve,      ["ă", "ắ", "ằ", "ẳ", "ẵ", "ặ"]),
+        ("e", .none,       ["e", "é", "è", "ẻ", "ẽ", "ẹ"]),
+        ("e", .circumflex, ["ê", "ế", "ề", "ể", "ễ", "ệ"]),
+        ("i", .none,       ["i", "í", "ì", "ỉ", "ĩ", "ị"]),
+        ("o", .none,       ["o", "ó", "ò", "ỏ", "õ", "ọ"]),
+        ("o", .circumflex, ["ô", "ố", "ồ", "ổ", "ỗ", "ộ"]),
+        ("o", .horn,       ["ơ", "ớ", "ờ", "ở", "ỡ", "ợ"]),
+        ("u", .none,       ["u", "ú", "ù", "ủ", "ũ", "ụ"]),
+        ("u", .horn,       ["ư", "ứ", "ừ", "ử", "ữ", "ự"]),
+        ("y", .none,       ["y", "ý", "ỳ", "ỷ", "ỹ", "ỵ"])
+    ]
+
+    private static let reverseVowelMap: [Character: (base: Character, mod: VowelMod, tone: Tone)] = {
+        var map: [Character: (Character, VowelMod, Tone)] = [:]
+        for entry in vowelTables {
+            for (toneIdx, ch) in entry.chars.enumerated() {
+                if let tone = Tone(rawValue: toneIdx) {
+                    map[ch] = (entry.base, entry.mod, tone)
+                }
+            }
+        }
+        return map
+    }()
+
     var inputMethod: InputMethodType = .telex
     var toneStyle: TonePlacementStyle = .modern
     var smartAutoFix: Bool = true
@@ -78,9 +114,11 @@ final class TelexEngine {
     private var rawHistory: [RawEntry] = []
     private var restoredAsForeign = false
     private var autoUpgradedUO = false
+    private var lastCommitted: CommittedSnapshot?
 
     var currentOutput: String { lastRendered }
 
+    /// Clears only the current active word buffer.
     func reset() {
         slots.removeAll(keepingCapacity: true)
         rawHistory.removeAll(keepingCapacity: true)
@@ -89,12 +127,54 @@ final class TelexEngine {
         autoUpgradedUO = false
     }
 
+    /// Clears active word buffer AND last-committed Space history (e.g. click, Return, Arrows, Cmd shortcuts).
+    func resetAll() {
+        reset()
+        lastCommitted = nil
+    }
+
+    /// Parses a rendered Vietnamese word (e.g. macro/autocorrect output like "không" or "được") back into CharSlots.
+    private func parseRenderedWord(_ word: String) -> [CharSlot] {
+        var out: [CharSlot] = []
+        out.reserveCapacity(word.count)
+        for ch in word {
+            let isUpper = String(ch) != String(ch).lowercased()
+            let lower = Character(String(ch).lowercased())
+            if lower == "đ" {
+                out.append(CharSlot(base: "d", isUpper: isUpper, mod: .none, tone: .none, isDStroke: true))
+            } else if let info = Self.reverseVowelMap[lower] {
+                out.append(CharSlot(base: info.base, isUpper: isUpper, mod: info.mod, tone: info.tone, isDStroke: false))
+            } else {
+                out.append(CharSlot(base: lower, isUpper: isUpper, mod: .none, tone: .none, isDStroke: false))
+            }
+        }
+        return out
+    }
+
     /// Handles Backspace cleanly while keeping slots, rawHistory, and lastRendered strictly in sync.
+    /// If the active buffer is empty right after Space(s), restores the previously committed word so the user can add/fix tones!
     func handleBackspace() -> Bool {
-        guard !slots.isEmpty else {
+        if slots.isEmpty {
+            if var snap = lastCommitted {
+                snap.trailingSpaces -= 1
+                if snap.trailingSpaces <= 0 {
+                    slots = snap.slots
+                    rawHistory = snap.rawHistory
+                    lastRendered = snap.lastRendered
+                    restoredAsForeign = snap.restoredAsForeign
+                    autoUpgradedUO = snap.autoUpgradedUO
+                    lastCommitted = nil
+                } else {
+                    lastCommitted = snap
+                }
+                return true
+            }
             reset()
             return false
         }
+
+        // Editing inside an active word invalidates any older snapshot
+        lastCommitted = nil
 
         if restoredAsForeign {
             slots.removeLast()
@@ -139,31 +219,63 @@ final class TelexEngine {
         return true
     }
 
-    /// Called when Space/Punctuation finishes a word:
+    /// Called when Space finishes a word:
     /// 1) Applies macros (gõ tắt) if enabled.
     /// 2) Applies Laban-style smart typo & transposition autocorrect if enabled (never on foreign/English words).
+    /// 3) Saves a snapshot of the committed word so pressing Backspace after Space lets the user add/fix tones!
     func processWordCommit() -> (backspaces: Int, text: String)? {
-        guard !lastRendered.isEmpty else { return nil }
+        if lastRendered.isEmpty {
+            if var snap = lastCommitted {
+                snap.trailingSpaces += 1
+                lastCommitted = snap
+            }
+            return nil
+        }
+
         let original = lastRendered
         let wasForeign = restoredAsForeign
-        defer { reset() }
+        var replacement: (backspaces: Int, text: String)? = nil
 
         // 1. User macros (gõ tắt) — works even for consonant-only shortcuts like "vn", "dc", "bt", "ntn"
         if macrosEnabled {
             let key = original.lowercased()
             if let expansion = macros[key] {
-                return (original.count, matchCapitalization(from: original, to: expansion))
+                replacement = (original.count, matchCapitalization(from: original, to: expansion))
             }
         }
 
         // 2. Laban-style smart typo & transposition autocorrect (Vietnamese words only!)
-        if smartAutoFix && !wasForeign {
+        if replacement == nil && smartAutoFix && !wasForeign {
             if let fixed = labanAutocorrect(word: original), fixed != original {
-                return (original.count, matchCapitalization(from: original, to: fixed))
+                replacement = (original.count, matchCapitalization(from: original, to: fixed))
             }
         }
 
-        return nil
+        // Save snapshot reflecting the FINAL text displayed on screen before the Space
+        if let rep = replacement {
+            let finalSlots = parseRenderedWord(rep.text)
+            let finalRaw = rep.text.map { RawEntry(char: $0, role: .base) }
+            lastCommitted = CommittedSnapshot(
+                slots: finalSlots,
+                rawHistory: finalRaw,
+                lastRendered: rep.text,
+                restoredAsForeign: false,
+                autoUpgradedUO: false,
+                trailingSpaces: 1
+            )
+        } else {
+            lastCommitted = CommittedSnapshot(
+                slots: slots,
+                rawHistory: rawHistory,
+                lastRendered: original,
+                restoredAsForeign: wasForeign,
+                autoUpgradedUO: autoUpgradedUO,
+                trailingSpaces: 1
+            )
+        }
+
+        reset()
+        return replacement
     }
 
     private func matchCapitalization(from source: String, to target: String) -> String {
@@ -303,7 +415,7 @@ final class TelexEngine {
         let isUpper = String(ch) != String(ch).lowercased()
 
         guard let ascii = lower.asciiValue else {
-            reset()
+            resetAll()
             return nil
         }
 
@@ -311,9 +423,12 @@ final class TelexEngine {
         let isVNIDigit = (inputMethod == .vni && ascii >= 48 && ascii <= 57)
 
         guard isLetter || isVNIDigit else {
-            reset()
+            resetAll()
             return nil
         }
+
+        // Typing a new word after Space discards the previous word snapshot
+        lastCommitted = nil
 
         // If this word was already detected as English/foreign (e.g. "dashboard", "vnexpress", "google"),
         // pass through raw characters directly with zero modification.
@@ -876,23 +991,7 @@ final class TelexEngine {
         if s.base == "d" && s.isDStroke {
             return s.isUpper ? "Đ" : "đ"
         }
-        let table: [Character]?
-        switch (s.base, s.mod) {
-        case ("a", .none):       table = ["a", "á", "à", "ả", "ã", "ạ"]
-        case ("a", .circumflex): table = ["â", "ấ", "ầ", "ẩ", "ẫ", "ậ"]
-        case ("a", .breve):      table = ["ă", "ắ", "ằ", "ẳ", "ẵ", "ặ"]
-        case ("e", .none):       table = ["e", "é", "è", "ẻ", "ẽ", "ẹ"]
-        case ("e", .circumflex): table = ["ê", "ế", "ề", "ể", "ễ", "ệ"]
-        case ("i", .none):       table = ["i", "í", "ì", "ỉ", "ĩ", "ị"]
-        case ("o", .none):       table = ["o", "ó", "ò", "ỏ", "õ", "ọ"]
-        case ("o", .circumflex): table = ["ô", "ố", "ồ", "ổ", "ỗ", "ộ"]
-        case ("o", .horn):       table = ["ơ", "ớ", "ờ", "ở", "ỡ", "ợ"]
-        case ("u", .none):       table = ["u", "ú", "ù", "ủ", "ũ", "ụ"]
-        case ("u", .horn):       table = ["ư", "ứ", "ừ", "ử", "ữ", "ự"]
-        case ("y", .none):       table = ["y", "ý", "ỳ", "ỷ", "ỹ", "ỵ"]
-        default:                 table = nil
-        }
-
+        let table = Self.vowelTables.first(where: { $0.base == s.base && $0.mod == s.mod })?.chars
         let ch: Character = table?[s.tone.rawValue] ?? s.base
         if s.isUpper {
             return Character(String(ch).uppercased())
@@ -939,7 +1038,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
 
     var inputMethod: InputMethodType {
         get { stateLock.lock(); defer { stateLock.unlock() }; return engine.inputMethod }
-        set { stateLock.lock(); engine.inputMethod = newValue; engine.reset(); stateLock.unlock() }
+        set { stateLock.lock(); engine.inputMethod = newValue; engine.resetAll(); stateLock.unlock() }
     }
 
     var toneStyle: TonePlacementStyle {
@@ -1026,14 +1125,14 @@ final class VietnameseIMEManager: @unchecked Sendable {
             let bid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
             self?.stateLock.lock()
             self?._frontmostBundleID = bid
-            self?.engine.reset()
+            self?.engine.resetAll()
             self?.stateLock.unlock()
         }
 
         // Passive, read-only mouse monitor (NEVER intercepts or blocks mouse clicks!)
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.stateLock.lock()
-            self?.engine.reset()
+            self?.engine.resetAll()
             self?.stateLock.unlock()
         }
 
@@ -1055,10 +1154,10 @@ final class VietnameseIMEManager: @unchecked Sendable {
                 place: .headInsertEventTap,
                 options: .defaultTap,
                 eventsOfInterest: mask,
-                callback: { _, type, event, userInfo -> Unmanaged<CGEvent>? in
+                callback: { proxy, type, event, userInfo -> Unmanaged<CGEvent>? in
                     guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
                     let mgr = Unmanaged<VietnameseIMEManager>.fromOpaque(userInfo).takeUnretainedValue()
-                    return mgr.handleEvent(type: type, event: event)
+                    return mgr.handleEvent(proxy: proxy, type: type, event: event)
                 },
                 userInfo: refcon
             ) else {
@@ -1107,7 +1206,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         stateLock.lock()
         let rl = tapRunLoop
         let tap = eventTap
-        engine.reset()
+        engine.resetAll()
         _isRunning = false
         stateLock.unlock()
 
@@ -1135,7 +1234,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         stateLock.lock()
         _isVietnameseMode.toggle()
         let mode = _isVietnameseMode
-        engine.reset()
+        engine.resetAll()
         stateLock.unlock()
 
         let cb = onModeChanged
@@ -1145,7 +1244,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         return mode
     }
 
-    private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             stateLock.lock()
             let tap = eventTap
@@ -1184,7 +1283,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
 
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
             stateLock.lock()
-            engine.reset()
+            engine.resetAll()
             stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
@@ -1201,7 +1300,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
             let commit = engine.processWordCommit()
             stateLock.unlock()
             if let commit = commit {
-                sendReplacement(backspaces: commit.backspaces, text: commit.text + " ")
+                sendReplacement(proxy: proxy, backspaces: commit.backspaces, text: commit.text + " ")
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -1214,7 +1313,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         ]
         if breakers.contains(keyCode) {
             stateLock.lock()
-            engine.reset()
+            engine.resetAll()
             stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
@@ -1224,7 +1323,7 @@ final class VietnameseIMEManager: @unchecked Sendable {
         event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
         guard length == 1, let scalar = UnicodeScalar(chars[0]) else {
             stateLock.lock()
-            engine.reset()
+            engine.resetAll()
             stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
@@ -1238,39 +1337,44 @@ final class VietnameseIMEManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        sendReplacement(backspaces: result.backspaces, text: result.text)
+        sendReplacement(proxy: proxy, backspaces: result.backspaces, text: result.text)
         return nil
     }
 
-    private func sendReplacement(backspaces: Int, text: String) {
-        let src = CGEventSource(stateID: .hidSystemState)
+    /// Injects synthetic Backspaces + Unicode replacement directly at `proxy` (strict FIFO order with zero `usleep` stall!).
+    /// Uses `.privateState` and clears modifier flags so held Shift/CapsLock during fast typing never leaks into Delete or replacement chars.
+    private func sendReplacement(proxy: CGEventTapProxy, backspaces: Int, text: String) {
+        let src = CGEventSource(stateID: .privateState)
+
+        let postEvent: (CGEvent) -> Void = { ev in
+            ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
+            ev.flags = []
+            ev.tapPostEvent(proxy)
+        }
 
         for _ in 0..<backspaces {
             if let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Delete), keyDown: true),
                let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Delete), keyDown: false) {
-                down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-                down.post(tap: .cgSessionEventTap)
-                up.post(tap: .cgSessionEventTap)
+                postEvent(down)
+                postEvent(up)
             }
-        }
-
-        // Dynamic sync yield so Chrome/Electron/IDE finishes processing all Backspaces before inserting Unicode text
-        if backspaces > 0 && !text.isEmpty {
-            let delay = useconds_t(min(6000, max(2000, backspaces * 900)))
-            usleep(delay)
         }
 
         if !text.isEmpty {
             let utf16 = Array(text.utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                down.post(tap: .cgSessionEventTap)
-                up.post(tap: .cgSessionEventTap)
+            // Chunk in <= 16 UTF-16 code units to avoid macOS CGEvent unicode buffer limits on long macros
+            var offset = 0
+            while offset < utf16.count {
+                let end = min(utf16.count, offset + 16)
+                let slice = Array(utf16[offset..<end])
+                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                    down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
+                    up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
+                    postEvent(down)
+                    postEvent(up)
+                }
+                offset = end
             }
         }
     }
